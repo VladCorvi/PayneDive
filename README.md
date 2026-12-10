@@ -1,6 +1,6 @@
 # Dive & Shoot (Max Payne Shootdodge)
 
-Max Payne-style shootdodge dive and combat roll while shooting on land. Trigger with Aim + Jump (RMB+Space / LT+A / L2+Cross on DualSense) or Alt+V (rebindable) to lunge forward, sideways, or backward while continuously firing at your reticle. v0.1.1 makes the controller trigger reliable on PlayStation and Xbox pads. Includes optional Bullet Time slow-mo (50%/35%/Off), Shootdodge Dive vs Combat Roll styles, configurable dive power, and brief 0.35s dodge i-frames.
+Max Payne-style shootdodge dive and combat roll while shooting on land. Trigger with Aim + Jump (RMB+Space / LT+A / L2+Cross on DualSense) or 1 (the digit-row 1, rebindable) to lunge forward, sideways, or backward while continuously firing at your reticle. v0.1.1 makes the controller trigger reliable on PlayStation and Xbox pads. Includes optional Bullet Time slow-mo (50%/35%/Off), Shootdodge Dive vs Combat Roll styles, configurable dive power, and brief 0.35s dodge i-frames.
 
 A [VIper](https://github.com/viper-community/viper) mod for GTA VI. Install it from the mod store
 in the VIper launcher.

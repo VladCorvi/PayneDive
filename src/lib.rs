@@ -2,7 +2,7 @@
 //!
 //! Max Payne 3-style Shootdodge dive & combat roll while shooting guns on land:
 //! - **Triggers**:
-//!   - Dedicated hotkey `dive_shoot` (default `Alt+V`, auto-seeded into
+//!   - Dedicated hotkey `dive_shoot` (default `1`, the digit-row 1, auto-seeded into
 //!     `mods/viper_dive_and_shoot.toml` under `[keys]` for VIper Launcher -> Key Bindings).
 //!   - Optional **Aim + Jump (`RMB + Space` / `LT + A` / `L2 + Cross`)** auto-trigger (enabled by default)
 //!     so both keyboard/mouse and controller players can dive effortlessly mid-firefight.
@@ -58,13 +58,16 @@ use viper_rt::math;
 #[cfg(not(test))]
 use viper_rt::sys;
 
+mod hotkeys;
+
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.1";
+const MOD_VERSION: &str = "0.1.2";
 
 /// Default hotkey seeded into `mods/viper_dive_and_shoot.toml` under `[keys]`.
-const DEFAULT_KEY_DIVE_SHOOT: &str = "Alt+V";
+/// Default dive hotkey: a plain key (see `hotkeys`). Was Alt+V before 0.1.2.
+const DEFAULT_KEY_DIVE_SHOOT: &str = "1";
 
 // Verified GTA VI 1.0.2.1 native hashes (resolved dynamically at runtime via `index_running_game`).
 const HASH_SHOOT_IGNORE_ENTITY: u64 = 0xF485_D074_1C58_8BD1;
@@ -665,7 +668,7 @@ fn smoothstep(t: f32) -> f32 {
 // VIper Launcher Key Bindings TOML seeding (`mods/viper_dive_and_shoot.toml`)
 // ---------------------------------------------------------------------------
 
-/// Seeds missing `[keys]` entry (`dive_shoot = "Alt+V"`) into `mods/viper_dive_and_shoot.toml`
+/// Seeds missing `[keys]` entry (`dive_shoot = "1"`) into `mods/viper_dive_and_shoot.toml`
 /// so VIper Launcher's Key Bindings tab displays and lets users rebind `dive_shoot` alongside
 /// `menu`. Never overwrites existing user bindings or `[mod]` settings.
 fn seed_missing_keybindings_toml(existing: &str) -> Option<String> {
@@ -1103,6 +1106,8 @@ struct ModState {
     last_custom_shot_ms: u64,
     last_recoil_ms: u64,
     cached_weapon_cadence: (u32, u64, i32),
+    /// The dive key as the player reads it (their binding, else the default).
+    dive_key: String,
 }
 
 impl ModState {
@@ -1121,6 +1126,7 @@ impl ModState {
             last_custom_shot_ms: 0,
             last_recoil_ms: 0,
             cached_weapon_cadence: (0, 175, 45),
+            dive_key: String::from(DEFAULT_KEY_DIVE_SHOOT),
         }
     }
 
@@ -1593,7 +1599,7 @@ impl DiveShootMenu {
             Row::toggle("Dodge I-Frames (0.35s)", cfg.dodge_iframes)
                 .description("Brief anti-ragdoll & grazing protection during launch"),
             Row::action("Test Dive Now")
-                .detail(DEFAULT_KEY_DIVE_SHOOT)
+                .detail(st.dive_key.clone())
                 .description("Trigger a dive immediately (or press your bound hotkey)"),
         ]
     }
@@ -1717,9 +1723,13 @@ fn register(m: &mut Mod) {
         state: Rc::clone(&state),
     });
 
-    // Dedicated dive hotkey (default Alt+V, auto-seeded into mods/viper_dive_and_shoot.toml).
+    // Dedicated dive hotkey (default 1, auto-seeded into mods/viper_dive_and_shoot.toml). The
+    // one-time move off the old Alt+V default runs first, so a moved key works from this start on.
+    let keys = hotkeys::load_and_migrate();
+    state.borrow_mut().dive_key =
+        hotkeys::key_label(hotkeys::key_now(m, keys.as_ref(), "dive_shoot"), DEFAULT_KEY_DIVE_SHOOT);
     let s_action = Rc::clone(&state);
-    m.action("dive_shoot", Chord::new(Key::V).alt(), move |g| {
+    hotkeys::action_now(m, keys.as_ref(), "dive_shoot", Chord::new(Key::D1), move |g| {
         trigger_dive(g, &s_action, true)
     });
 
@@ -1743,7 +1753,7 @@ fn register(m: &mut Mod) {
             Ok(Flow::Continue)
         });
         s_start.borrow_mut().tick_task = Some(task);
-        viper::log!("dive-and-shoot v{MOD_VERSION} ready (hotkey {DEFAULT_KEY_DIVE_SHOOT} or Aim+Jump)");
+        viper::log!("dive-and-shoot v{MOD_VERSION} ready (hotkey {} or Aim+Jump)", s_start.borrow().dive_key);
         Ok(())
     });
 
@@ -1947,7 +1957,7 @@ mod tests {
 
     #[test]
     fn toml_keybind_seeding_adds_default_without_overwriting_user_bind() {
-        // Empty file -> seeds dive_shoot = "Alt+V".
+        // Empty file -> seeds dive_shoot = "1".
         let seeded = seed_missing_keybindings_toml("").expect("should seed empty TOML");
         let (cfg, _) = Config::parse(&seeded);
         assert_eq!(cfg.get("keys.dive_shoot"), Some(DEFAULT_KEY_DIVE_SHOOT));
