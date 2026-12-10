@@ -64,7 +64,7 @@ mod probe;
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.4";
+const MOD_VERSION: &str = "0.1.5";
 
 /// Default hotkey seeded into `mods/viper_dive_and_shoot.toml` under `[keys]`.
 /// Default dive hotkey: a plain key (see `hotkeys`). Was Alt+V before 0.1.2.
