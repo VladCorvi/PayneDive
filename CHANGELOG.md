@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.1.4
+
+- **Fix: the dive and the combat roll now actually move you.** The mod used to set your speed once
+  at the start, and the game's own walking/aiming movement cancelled it straight away, so the
+  dive started (slow motion, pose, shooting) but you stayed where you were. Now the mod moves you
+  along the dive every frame: forward, sideways or back as you steer, following slopes and steps,
+  and stopping at walls. Measured: 0.0 m before, 4.6-5.0 m for a Normal Shootdodge dive now.
+  This was the "diving does not work on PlayStation" report: the L2 + Cross gesture was being
+  detected, the dive itself didn't move.
+- Aim + Jump also reads the game's menu-accept and left-trigger actions (Cross / A, L2 / LT also
+  drive them), as a backup when the game holds Jump or Aim back.
+- The log (`mods/viper-dive-and-shoot.log`) now has one line per Jump/Cross press while aiming
+  (or the hotkey): which inputs were seen, and whether a dive started or why not (mod off,
+  "Trigger on Aim + Jump" off, cooling down, not on solid ground on foot). Each dive also logs
+  how far it moved.
+- Built on VIper 8711262f.
 ## v0.1.3
 
 - **Fix: no more crash when the menu opens.** The previous release was built on a VIper menu change (text that shrinks to fit) that made the game crash with a "device removed" error whenever this mod's menu opened. The menu is back to the VIper 0.2.24 one; your keys and settings are kept (VIper 8711262f).

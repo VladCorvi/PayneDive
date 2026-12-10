@@ -59,11 +59,12 @@ use viper_rt::math;
 use viper_rt::sys;
 
 mod hotkeys;
+mod probe;
 
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.3";
+const MOD_VERSION: &str = "0.1.4";
 
 /// Default hotkey seeded into `mods/viper_dive_and_shoot.toml` under `[keys]`.
 /// Default dive hotkey: a plain key (see `hotkeys`). Was Alt+V before 0.1.2.
@@ -80,6 +81,11 @@ const SOUND_DIVE_WHOOSH: u32 = 0x2290_93E8;
 const CTRL_ATTACK2: Control = Control::named("INPUT_ATTACK2");
 const CTRL_ACCURATE_AIM: Control = Control::named("INPUT_ACCURATE_AIM");
 const CTRL_DIVE: Control = Control::named("INPUT_DIVE");
+/// Cross / A also reads as the menu accept action and L2 / LT as the menu left trigger (measured:
+/// both hold alongside JUMP / AIM on a pad that reaches the game through the runtime, as a native
+/// DualSense does). They are extra sources for when the game holds JUMP or AIM back in some state.
+const CTRL_FRONTEND_ACCEPT: Control = Control::named("INPUT_FRONTEND_ACCEPT");
+const CTRL_FRONTEND_LT: Control = Control::named("INPUT_FRONTEND_LT");
 
 /// Aim stays "seen" this long (ms) after the last aim signal, so Aim + Jump/Cross still counts when
 /// the game drops aim on the jump press before the mod's next tick (ticks run ~10-30 times a second).
@@ -1108,6 +1114,12 @@ struct ModState {
     cached_weapon_cadence: (u32, u64, i32),
     /// The dive key as the player reads it (their binding, else the default).
     dive_key: String,
+    /// Where the running dive started (for the end-of-dive log line).
+    dive_start_pos: Option<Vec3>,
+    /// Last "jump without aim" log line (rate limit).
+    last_jump_no_aim_log_ms: u64,
+    /// Path of the running dive.
+    guide: Option<DiveGuide>,
 }
 
 impl ModState {
@@ -1127,6 +1139,9 @@ impl ModState {
             last_recoil_ms: 0,
             cached_weapon_cadence: (0, 175, 45),
             dive_key: String::from(DEFAULT_KEY_DIVE_SHOOT),
+            dive_start_pos: None,
+            last_jump_no_aim_log_ms: 0,
+            guide: None,
         }
     }
 
@@ -1258,21 +1273,45 @@ fn check_live_eligibility(g: &Game<'_>, me: &Ped<'_>) -> bool {
     is_dive_eligible(alive, in_vehicle, vel_z, ground_clearance, in_water)
 }
 
+/// Hotkey path: starts a dive, logs the attempt, and tells the player why when it can't.
 fn trigger_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>, notify_on_reject: bool) -> Result<()> {
+    match start_dive(g, state) {
+        Ok(()) => viper::log!("dive-and-shoot v{MOD_VERSION}: hotkey {} -> dive", state.borrow().dive_key),
+        Err(why) => {
+            viper::log!(
+                "dive-and-shoot v{MOD_VERSION}: hotkey {} -> no dive: {why}",
+                state.borrow().dive_key
+            );
+            if notify_on_reject {
+                let msg = match why {
+                    WHY_DISABLED => "Dive & Shoot is disabled in the mod menu.",
+                    WHY_INELIGIBLE => "Dive & Shoot only works on solid ground on foot.",
+                    _ => "",
+                };
+                if !msg.is_empty() {
+                    let _ = g.notify(msg);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+const WHY_DISABLED: &str = "mod disabled in its menu";
+const WHY_INELIGIBLE: &str = "not on solid ground on foot (vehicle, water, falling or dead)";
+const WHY_BUSY: &str = "a dive is running or cooling down";
+const WHY_NO_PLAYER: &str = "no player ped";
+
+/// Starts a dive; `Err` says why not.
+fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Result<(), &'static str> {
     let cfg = state.borrow().config;
     if !cfg.enabled {
-        if notify_on_reject {
-            let _ = g.notify("Dive & Shoot is disabled in the mod menu.");
-        }
-        return Ok(());
+        return Err(WHY_DISABLED);
     }
 
-    let me = g.player()?;
+    let me = g.player().map_err(|_| WHY_NO_PLAYER)?;
     if !check_live_eligibility(g, &me) {
-        if notify_on_reject {
-            let _ = g.notify("Dive & Shoot only works on solid ground on foot.");
-        }
-        return Ok(());
+        return Err(WHY_INELIGIBLE);
     }
 
     let cam = g.gameplay_camera();
@@ -1294,7 +1333,7 @@ fn trigger_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>, notify_on_reject: b
                 st.last_recoil_ms = 0;
                 act
             }
-            Err(_) => return Ok(()),
+            Err(_) => return Err(WHY_BUSY),
         }
     };
 
@@ -1302,6 +1341,13 @@ fn trigger_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>, notify_on_reject: b
     let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_DIVE_WHOOSH);
 
     let mut st = state.borrow_mut();
+    st.dive_start_pos = me.position().ok();
+    st.guide = st.dive_start_pos.map(|start| DiveGuide {
+        start,
+        ground_offset: ground_below(g, &me, start).map(|z| start.z - z).unwrap_or(1.0),
+        done: 0.0,
+        blocked: false,
+    });
     apply_tick_actions(g, &me, &mut st, actions, now_ms);
     viper::log!(
         "dive-and-shoot v{MOD_VERSION}: started {} ({}) slow_mo={} power={}",
@@ -1425,33 +1471,12 @@ fn apply_tick_actions(
         st.slow_mo_applied = false;
     }
 
-    // Launch velocity impulse.
-    if act.apply_launch_impulse {
-        let _ = me.entity().activate_physics();
-        let (h_speed, z_speed) = st.sm.power.launch_speeds(st.sm.style);
-        let cur_vel = me.velocity().unwrap_or(Vec3::ZERO);
-        let target_vel = Vec3::new(
-            st.sm.dir.x * h_speed + cur_vel.x * 0.20,
-            st.sm.dir.y * h_speed + cur_vel.y * 0.20,
-            z_speed,
-        );
-        let _ = me.set_velocity(target_vel);
-    } else if act.sustain_airborne_factor > 0.0 {
-        // Light horizontal sustain so GTA's locomotion doesn't immediately kill the dive lunge.
-        let (h_speed, _) = st.sm.power.launch_speeds(st.sm.style);
-        if let Ok(cur_vel) = me.velocity() {
-            let desired_xy = h_speed * (0.65 + 0.25 * act.sustain_airborne_factor);
-            let cur_proj = cur_vel.x * st.sm.dir.x + cur_vel.y * st.sm.dir.y;
-            if cur_proj < desired_xy {
-                let boost = (desired_xy - cur_proj) * 0.45;
-                let new_vel = Vec3::new(
-                    cur_vel.x + st.sm.dir.x * boost,
-                    cur_vel.y + st.sm.dir.y * boost,
-                    cur_vel.z,
-                );
-                let _ = me.set_velocity(new_vel);
-            }
-        }
+    // Move along the dive path. A one-off velocity (what 0.1.3 and earlier did) is cancelled by
+    // the game's on-foot locomotion within a frame or two, so the player stayed in place (measured:
+    // 0.0 m moved). The player is now placed on the path every tick, following the ground and
+    // stopping at walls, with the matching velocity so the motion carries on after the dive.
+    if act.phase.is_active() {
+        guide_step(g, me, st, now_ms);
     }
 
     // Shoot while diving & rolling.
@@ -1476,6 +1501,97 @@ fn apply_tick_actions(
             recoil_env,
         );
     }
+}
+
+/// Planned travel of a dive `elapsed_ms` after it started: `(distance along the direction in m,
+/// lift above the start height in m, current horizontal speed in m/s)`. Real time, like the rest
+/// of the state machine. The flight covers most of the distance; the landing slides a little more.
+fn dive_path(style: DiveStyle, power: DivePower, elapsed_ms: u64) -> (f32, f32, f32) {
+    let (h_speed, z_speed) = power.launch_speeds(style);
+    let air_s = style.airborne_end_ms() as f32 / 1000.0;
+    let slide_s = (style.total_duration_ms() - style.airborne_end_ms()) as f32 / 1000.0;
+    // Peak height of a jump at z_speed (g = 9.8), flattened for the low roll.
+    let peak = match style {
+        DiveStyle::ShootdodgeDive => z_speed * z_speed / 19.6,
+        DiveStyle::CombatRoll => 0.12,
+    };
+    let fly = h_speed * air_s * 0.8;
+    let slide = h_speed * slide_s * 0.25;
+    let t = elapsed_ms as f32 / 1000.0;
+    if t < air_s {
+        let p = t / air_s;
+        // Starts at full speed and eases a little towards the landing.
+        let d = fly * (p * (1.2 - 0.2 * p));
+        let speed = fly / air_s * (1.2 - 0.4 * p);
+        (d, 4.0 * peak * p * (1.0 - p), speed)
+    } else {
+        let p = ((t - air_s) / slide_s.max(0.01)).clamp(0.0, 1.0);
+        // Decelerating slide: d = slide * (1 - (1 - p)^2).
+        let d = fly + slide * (1.0 - (1.0 - p) * (1.0 - p));
+        let speed = 2.0 * slide / slide_s.max(0.01) * (1.0 - p);
+        (d, 0.0, speed)
+    }
+}
+
+/// Where a running dive started and how far it has got.
+#[derive(Clone, Copy, Debug)]
+struct DiveGuide {
+    start: Vec3,
+    /// Height of the ped's position above the ground at the start.
+    ground_offset: f32,
+    /// Distance travelled so far (stops growing at a wall).
+    done: f32,
+    blocked: bool,
+}
+
+fn ground_below(g: &Game<'_>, me: &Ped<'_>, at: Vec3) -> Option<f32> {
+    g.raycast(
+        at + Vec3::new(0.0, 0.0, 1.2),
+        at - Vec3::new(0.0, 0.0, 4.0),
+        Hits::MAP | Hits::OBJECTS | Hits::VEHICLES,
+        Some(&me.entity()),
+    )
+    .ok()
+    .flatten()
+    .map(|hit| hit.position.z)
+}
+
+fn guide_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
+    let Some(mut gd) = st.guide else { return };
+    let elapsed = now_ms.saturating_sub(st.sm.started_ms);
+    let (want, lift, speed) = dive_path(st.sm.style, st.sm.power, elapsed);
+    let dir = Vec3::new(st.sm.dir.x, st.sm.dir.y, 0.0);
+    let Ok(cur) = me.position() else { return };
+    if !gd.blocked && want > gd.done {
+        // Wall check at chest height from where the ped is to where it should be, plus a margin.
+        let step = want - gd.done;
+        let from = cur + Vec3::new(0.0, 0.0, 0.3);
+        let to = from + dir * (step + 0.45);
+        let hit = g
+            .raycast(from, to, Hits::MAP | Hits::OBJECTS | Hits::VEHICLES, Some(&me.entity()))
+            .ok()
+            .flatten();
+        if let Some(h) = hit {
+            let room = (h.position - from).dot(dir) - 0.45;
+            gd.done += room.clamp(0.0, step);
+            gd.blocked = true;
+        } else {
+            gd.done = want;
+        }
+    }
+    let flat = gd.start + dir * gd.done;
+    // Follow the ground (slopes, kerbs, steps down); with no ground in reach keep the start height.
+    let base_z = ground_below(g, me, flat)
+        .map(|z| z + gd.ground_offset)
+        .filter(|z| (z - gd.start.z).abs() < 3.0)
+        .unwrap_or(gd.start.z);
+    let target = Vec3::new(flat.x, flat.y, base_z + lift);
+    if !gd.blocked || (target - cur).length() > 0.05 {
+        let _ = me.set_position(target);
+    }
+    let v = if gd.blocked { Vec3::ZERO } else { dir * speed };
+    let _ = me.set_velocity(Vec3::new(v.x, v.y, 0.0));
+    st.guide = Some(gd);
 }
 
 fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
@@ -1518,6 +1634,18 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         let mut st = state.borrow_mut();
         let act = st.sm.tick(now_ms);
         apply_tick_actions(g, &me, &mut st, act, now_ms);
+        if !st.sm.is_active() {
+            if let (Some(from), Ok(to)) = (st.dive_start_pos.take(), me.position()) {
+                let d = to - from;
+                let blocked = st.guide.take().is_some_and(|gd| gd.blocked);
+                viper::log!(
+                    "dive-and-shoot v{MOD_VERSION}: dive ended, moved {:.1} m (up {:.1} m){}",
+                    Vec3::new(d.x, d.y, 0.0).distance(Vec3::ZERO),
+                    d.z,
+                    if blocked { ", stopped at a wall" } else { "" }
+                );
+            }
+        }
         return;
     }
 
@@ -1537,36 +1665,133 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
     // state. A quick Cross/A tap that starts and ends between two ticks still shows up as
     // "just released", and aim is remembered for a short grace because pressing Jump while
     // aiming can end the game's aim before the next tick reads it.
+    //
+    // A native DualSense never shows up in XInput: the runtime hands it to the game as a pad, so
+    // for it only the game's actions count. Cross / L2 drive the same actions as A / LT (JUMP and
+    // FRONTEND_ACCEPT, AIM and FRONTEND_LT), and all of them are read here.
     let pad = viper::pad::read_game_pad(viper_rt::sys::now_ms());
-    let jump_down = controls::pressed(g, controls::JUMP)
-        || controls::just_pressed(g, controls::JUMP)
-        || controls::pressed(g, CTRL_DIVE)
-        || controls::just_pressed(g, CTRL_DIVE)
-        || pad.is_button_down(viper::PadButton::A);
-    let jump_tapped = controls::just_released(g, controls::JUMP)
-        || controls::just_released(g, CTRL_DIVE);
-    let aim_now = g.is_aiming()
-        || control_active(g, controls::AIM)
-        || control_active(g, CTRL_ACCURATE_AIM)
-        || pad.left_trigger >= RAW_TRIGGER_AIM;
-    let should_trigger = {
+    let src = InputSeen::read(g, &pad);
+    let jump_down = src.jump_down();
+    let aim_now = src.aim_now();
+    let (rising, aiming, verdict) = {
         let mut st = state.borrow_mut();
         if aim_now {
             st.last_aim_seen_ms = now_ms;
         }
-        let jump_rising = (jump_down || jump_tapped) && !st.prev_jump_pressed;
+        let jump_rising = (jump_down || src.jump_tapped) && !st.prev_jump_pressed;
         st.prev_jump_pressed = jump_down;
         let aiming = aim_recent(aim_now, st.last_aim_seen_ms, now_ms);
-        st.config.enabled
-            && st.config.trigger_aim_jump
-            && jump_rising
-            && aiming
-            && st.sm.can_start(now_ms)
+        let verdict = if !jump_rising || !aiming {
+            None
+        } else if !st.config.enabled {
+            Some(Err(WHY_DISABLED))
+        } else if !st.config.trigger_aim_jump {
+            Some(Err("\"Trigger on Aim + Jump\" is off in the mod menu"))
+        } else if !st.sm.can_start(now_ms) {
+            Some(Err(WHY_BUSY))
+        } else {
+            Some(Ok(()))
+        };
+        (jump_rising, aiming, verdict)
     };
 
-    if should_trigger {
-        controls::disable(g, controls::JUMP);
-        let _ = trigger_dive(g, state, false);
+    // One line per Jump/Cross press while aiming (or within the aim grace): what was seen, and
+    // whether the dive started or why not.
+    if rising && aiming {
+        let result = match verdict {
+            Some(Ok(())) => {
+                controls::disable(g, controls::JUMP);
+                start_dive(g, state)
+            }
+            Some(Err(why)) => Err(why),
+            None => Ok(()),
+        };
+        match result {
+            Ok(()) => viper::log!("dive-and-shoot v{MOD_VERSION}: aim+jump seen ({}) -> dive", src.describe()),
+            Err(why) => viper::log!(
+                "dive-and-shoot v{MOD_VERSION}: aim+jump seen ({}) -> no dive: {why}",
+                src.describe()
+            ),
+        }
+    } else if rising && st_logs_jump_without_aim(state, now_ms) {
+        viper::log!(
+            "dive-and-shoot v{MOD_VERSION}: jump seen without aim ({}) -> no dive (hold L2 / LT / right mouse first)",
+            src.describe()
+        );
+    }
+}
+
+/// Logs a jump without aim at most once every 10 s (plain jumping is common).
+fn st_logs_jump_without_aim(state: &Rc<RefCell<ModState>>, now_ms: u64) -> bool {
+    let mut st = state.borrow_mut();
+    if st.last_jump_no_aim_log_ms == 0 || now_ms.saturating_sub(st.last_jump_no_aim_log_ms) >= 10_000 {
+        st.last_jump_no_aim_log_ms = now_ms;
+        true
+    } else {
+        false
+    }
+}
+
+/// Every Jump / Aim source read this tick, for the trigger and its log line.
+struct InputSeen {
+    jump: bool,
+    dive: bool,
+    accept: bool,
+    pad_a: bool,
+    jump_tapped: bool,
+    is_aiming: bool,
+    aim: bool,
+    accurate_aim: bool,
+    frontend_lt: bool,
+    pad_lt: u8,
+    pad_connected: bool,
+}
+
+impl InputSeen {
+    fn read(g: &Game<'_>, pad: &viper::PadState) -> Self {
+        let held = |c: Control| controls::pressed(g, c) || controls::just_pressed(g, c);
+        Self {
+            jump: held(controls::JUMP),
+            dive: held(CTRL_DIVE),
+            accept: held(CTRL_FRONTEND_ACCEPT),
+            pad_a: pad.is_button_down(viper::PadButton::A),
+            jump_tapped: controls::just_released(g, controls::JUMP)
+                || controls::just_released(g, CTRL_DIVE),
+            is_aiming: g.is_aiming(),
+            aim: control_active(g, controls::AIM),
+            accurate_aim: control_active(g, CTRL_ACCURATE_AIM),
+            frontend_lt: control_active(g, CTRL_FRONTEND_LT),
+            pad_lt: pad.left_trigger,
+            pad_connected: pad.connected,
+        }
+    }
+
+    fn aim_now(&self) -> bool {
+        self.is_aiming || self.aim || self.accurate_aim || self.pad_lt >= RAW_TRIGGER_AIM
+            // FRONTEND_LT also reads in menus, so it only counts at the moment Jump is down.
+            || (self.frontend_lt && (self.jump || self.dive))
+    }
+
+    fn jump_down(&self) -> bool {
+        // FRONTEND_ACCEPT is also Enter / the menu accept, so it only counts while aiming.
+        self.jump || self.dive || self.pad_a || (self.accept && (self.aim || self.is_aiming))
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "jump={} dive={} accept={} tapped={} pad_a={} | aiming={} aim={} accurate_aim={} frontend_lt={} pad_lt={} xinput_pad={}",
+            self.jump as u8,
+            self.dive as u8,
+            self.accept as u8,
+            self.jump_tapped as u8,
+            self.pad_a as u8,
+            self.is_aiming as u8,
+            self.aim as u8,
+            self.accurate_aim as u8,
+            self.frontend_lt as u8,
+            self.pad_lt,
+            self.pad_connected as u8
+        )
     }
 }
 
@@ -1586,7 +1811,7 @@ impl DiveShootMenu {
             Row::toggle("Enabled", cfg.enabled)
                 .description("Master switch for Dive & Shoot"),
             Row::toggle("Trigger on Aim + Jump", cfg.trigger_aim_jump)
-                .description("Dive automatically on RMB+Space / LT+A while aiming"),
+                .description("Dive on Jump while aiming: RMB+Space / LT+A / L2+Cross"),
             Row::action("Dive Style")
                 .detail(cfg.style.label())
                 .description("Shootdodge Dive (full leap) or Combat Roll (tight dodge)"),
@@ -1717,6 +1942,7 @@ impl MenuHandler for DiveShootMenu {
 fn register(m: &mut Mod) {
     m.author("VIper Community");
     let state = Rc::new(RefCell::new(ModState::new()));
+    let probe_on = m.setting_bool("probe_controls").unwrap_or(false);
 
     // Standardized mod menu (launcher auto-assigns a free F5-F12 key in Key Bindings).
     m.mod_menu(DiveShootMenu {
@@ -1747,6 +1973,13 @@ fn register(m: &mut Mod) {
             }
         }
 
+        if probe_on {
+            let mut p = probe::Probe::new();
+            g.every(16, move |g| {
+                p.tick(g);
+                Ok(Flow::Continue)
+            });
+        }
         let s_tick = Rc::clone(&s_start);
         let task = g.every(TICK_INTERVAL_MS, move |g| {
             tick_mod(g, &s_tick);
@@ -1975,6 +2208,30 @@ mod tests {
         let (cfg2, _) = Config::parse(&updated);
         assert_eq!(cfg2.get("keys.menu"), Some("F7"));
         assert_eq!(cfg2.get("keys.dive_shoot"), Some(DEFAULT_KEY_DIVE_SHOOT));
+    }
+
+    #[test]
+    fn dive_path_moves_forward_and_lands() {
+        for style in [DiveStyle::ShootdodgeDive, DiveStyle::CombatRoll] {
+            let (d0, l0, s0) = dive_path(style, DivePower::Normal, 0);
+            assert!(d0.abs() < 1e-4 && l0.abs() < 1e-4 && s0 > 5.0);
+            let mut prev = 0.0;
+            for ms in (0..=style.total_duration_ms()).step_by(16) {
+                let (d, lift, _) = dive_path(style, DivePower::Normal, ms);
+                assert!(d + 1e-4 >= prev, "{style:?} goes back at {ms}");
+                assert!(lift >= -1e-4 && lift < 0.8);
+                prev = d;
+            }
+            let (end, lift_end, speed_end) = dive_path(style, DivePower::Normal, style.total_duration_ms());
+            assert!(lift_end.abs() < 1e-4 && speed_end.abs() < 1e-3);
+            match style {
+                DiveStyle::ShootdodgeDive => assert!((4.0..7.0).contains(&end), "dive {end}"),
+                DiveStyle::CombatRoll => assert!((1.8..4.0).contains(&end), "roll {end}"),
+            }
+        }
+        let short = dive_path(DiveStyle::ShootdodgeDive, DivePower::Short, 2_000).0;
+        let long = dive_path(DiveStyle::ShootdodgeDive, DivePower::Long, 2_000).0;
+        assert!(short < long);
     }
 
     #[test]
