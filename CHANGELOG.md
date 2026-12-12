@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.1.9
+
+- **Fixed: the dive no longer teleports or flickers.** Up to 0.1.8 the mod placed you along the
+  dive path and wrote a dive pose into your skeleton on every update, and mods only update a few
+  times a second, so you jumped from spot to spot and your body flickered between the game's pose
+  and the mod's. Now the dive is the game's own jump, started by the mod even while you aim (the
+  game normally ignores Jump while aiming), and carried along the dive direction by speed while
+  you are in the air. The mod never moves you directly and never touches your pose, so the game
+  animates the take-off, the flight and the landing. Measured: 3.2-3.8 m per Normal dive, landing
+  and your gun back in hand afterwards.
+- Shooting during the dive is unchanged (the mod fires at your reticle while you hold Fire); the
+  game itself lowers the gun for the jump and raises it on landing.
+- Combat Roll uses the same jump, lower and shorter.
+
 ## v0.1.8
 
 - **Fixed: double presses in mod menus.** With several mods installed, one tap of an arrow key,

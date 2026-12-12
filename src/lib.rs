@@ -1,4 +1,4 @@
-//! Dive & Shoot (`viper_dive_and_shoot` v0.1.1) for GTA VI (VIper).
+//! Dive & Shoot (`viper_dive_and_shoot`) for GTA VI (VIper).
 //!
 //! Max Payne 3-style Shootdodge dive & combat roll while shooting guns on land:
 //! - **Triggers**:
@@ -10,15 +10,15 @@
 //!   - Triggers only on foot (not in a vehicle, not swimming, not falling from high altitude,
 //!     not dead/downed).
 //!   - Computes horizontal dive direction from live movement input relative to camera yaw
-//!     (forward, left, right, or backward Max Payne back-dive), applying a crisp lunge +
-//!     upward arc velocity impulse (`Normal` / `Long` / `Short` power presets).
+//!     (forward, left, right, or backward Max Payne back-dive). The dive is the game's own jump
+//!     (`Ped_RequestJumpEx`, which also works while aiming), carried along that direction by
+//!     velocity while airborne (`Normal` / `Long` / `Short` power presets). Nothing sets the
+//!     position or writes a pose, so the game animates the whole move.
 //! - **Shoot While Diving & Rolling**:
 //!   - Keeps your equipped firearm active throughout the airborne dive and landing combat roll,
 //!     allowing continuous aimed shooting toward the gameplay camera reticle (respecting weapon
 //!     cadence and ammo) via GTA VI's verified `SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY`
 //!     native whenever native shooting is suppressed mid-dive.
-//!   - Applies smooth procedural RAGE9 `crSkeleton` dive & combat-roll postures without locking
-//!     camera aim or trapping the player in ragdoll, always recovering cleanly to normal control.
 //! - **Optional Bullet Time & Dodge I-Frames**:
 //!   - Configurable Dive Slow-Mo (`50%` / `35%` / `Off`, default `50%`) that smoothly ramps back
 //!     and ALWAYS restores `1.0` time scale on recovery, death, vehicle entry, water entry,
@@ -41,9 +41,7 @@ use core::cell::RefCell;
 use viper::audio;
 use viper::camera;
 use viper::controls::{self, Control};
-use viper::facial::{
-    quat_from_euler, quat_mul, quat_normalize, SkeletonBufferView,
-};
+use viper::facial::SkeletonBufferView;
 use viper::glb::bones as skel_bones;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 use viper::native_mesh;
@@ -64,7 +62,7 @@ mod probe;
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.7";
+const MOD_VERSION: &str = "0.1.9";
 
 /// Default hotkey seeded into `mods/viper_dive_and_shoot.toml` under `[keys]`.
 /// Default dive hotkey: a plain key (see `hotkeys`). Was Alt+V before 0.1.2.
@@ -105,8 +103,6 @@ const COOLDOWN_DURATION_MS: u64 = 450;
 
 /// Tick cadence (ms) for fast input detection, skeleton posing, and dive shooting.
 const TICK_INTERVAL_MS: u64 = 16;
-/// Recoil visual kick duration (ms).
-const RECOIL_DURATION_MS: u64 = 100;
 /// Grace window (ms) after game-native shot detection to avoid double-firing.
 const NATIVE_SHOT_GRACE_MS: u32 = 85;
 
@@ -280,8 +276,8 @@ impl DivePower {
     /// Returns `(horizontal_speed_mps, upward_speed_mps)` for the given `DiveStyle`.
     fn launch_speeds(self, style: DiveStyle) -> (f32, f32) {
         let (base_h, base_z) = match style {
-            DiveStyle::ShootdodgeDive => (8.8, 3.2),
-            DiveStyle::CombatRoll => (7.2, 1.8),
+            DiveStyle::ShootdodgeDive => (6.0, 3.4),
+            DiveStyle::CombatRoll => (5.0, 1.4),
         };
         let mult = match self {
             Self::Normal => 1.0,
@@ -657,19 +653,6 @@ fn is_dive_eligible(
     }
 }
 
-/// Smooth bell-curve envelope `0 -> 1 -> 0` over `[0.0, 1.0]`.
-fn smooth_pulse(t: f32) -> f32 {
-    let c = t.clamp(0.0, 1.0);
-    let s = 4.0 * c * (1.0 - c);
-    s * s * (3.0 - 2.0 * s)
-}
-
-/// Smooth ease-in-out `0 -> 1` over `[0.0, 1.0]`.
-fn smoothstep(t: f32) -> f32 {
-    let c = t.clamp(0.0, 1.0);
-    c * c * (3.0 - 2.0 * c)
-}
-
 // ---------------------------------------------------------------------------
 // VIper Launcher Key Bindings TOML seeding (`mods/viper_dive_and_shoot.toml`)
 // ---------------------------------------------------------------------------
@@ -852,32 +835,8 @@ fn weapon_cadence_and_damage(name_hint: &str) -> (u64, i32) {
 }
 
 // ---------------------------------------------------------------------------
-// Direct RAGE9 crSkeleton procedural dive & combat-roll posing
+// Muzzle position (read-only skeleton query)
 // ---------------------------------------------------------------------------
-
-fn add_bone_euler(
-    view: &mut SkeletonBufferView,
-    skel: usize,
-    bone_id: u32,
-    pitch: f32,
-    yaw: f32,
-    roll: f32,
-) -> Option<usize> {
-    let idx = native_mesh::skeleton_bone_index(skel, bone_id)?;
-    if idx < 0 {
-        return None;
-    }
-    let bone_idx = idx as usize;
-    let slot = view.bone_to_slot(bone_idx)?;
-    let mut local = view.read_local(slot)?;
-    let delta = quat_from_euler(pitch, yaw, roll);
-    local.rot = quat_normalize(quat_mul(local.rot, delta));
-    if view.write_local(slot, local) {
-        Some(bone_idx)
-    } else {
-        None
-    }
-}
 
 /// Computes the world-space position of the ped's right hand (`SKEL_R_HAND`), if available.
 fn right_hand_world_pos(ped: &Ped<'_>) -> Option<Vec3> {
@@ -898,190 +857,6 @@ fn right_hand_world_pos(ped: &Ped<'_>) -> Option<Vec3> {
     let ped_pos = ped.position().ok()?;
     let [right, fwd, up] = ped.basis().ok()?;
     Some(ped_pos + right * obj.trans[0] + fwd * obj.trans[1] + up * obj.trans[2])
-}
-
-/// Applies procedural Shootdodge dive / combat-roll posture directly to the ped's `crSkeleton`
-/// while keeping the right weapon arm counter-oriented forward toward the aim reticle.
-fn apply_dive_skeleton_pose(
-    ped: &Ped<'_>,
-    style: DiveStyle,
-    dir_kind: DiveDirKind,
-    phase: DivePhase,
-    phase_t: f32,
-    recoil_env: f32,
-) {
-    let skel = native_mesh::ped_skeleton(ped);
-    if skel == 0 {
-        return;
-    }
-    // SAFETY: `skel` is a live `crSkeleton` returned by `ped_skeleton(ped)`.
-    let Some(mut view) = (unsafe { SkeletonBufferView::from_skeleton(skel) }) else {
-        return;
-    };
-
-    let (pelvis_pitch, pelvis_roll, spine_counter_pitch, leg_tuck, arm_lift) = match style {
-        DiveStyle::ShootdodgeDive => match phase {
-            DivePhase::Launching => {
-                let s = smoothstep(phase_t);
-                match dir_kind {
-                    DiveDirKind::Forward => (0.95 * s, 0.0, -0.45 * s, 0.45 * s, 0.35 * s),
-                    DiveDirKind::Backward => (-0.90 * s, 0.0, 0.45 * s, -0.50 * s, 0.30 * s),
-                    DiveDirKind::Right => (0.25 * s, 0.95 * s, -0.20 * s, 0.35 * s, 0.25 * s),
-                    DiveDirKind::Left => (0.25 * s, -0.95 * s, -0.20 * s, 0.35 * s, 0.25 * s),
-                }
-            }
-            DivePhase::Airborne => {
-                // Full horizontal Max Payne leap; slight easing into landing at the tail.
-                let hold = 1.0 - 0.15 * smoothstep((phase_t - 0.75) / 0.25);
-                match dir_kind {
-                    DiveDirKind::Forward => (1.18 * hold, 0.08 * hold, -0.58 * hold, 0.55 * hold, 0.45 * hold),
-                    DiveDirKind::Backward => (-1.12 * hold, 0.0, 0.56 * hold, -0.65 * hold, 0.40 * hold),
-                    DiveDirKind::Right => (0.30 * hold, 1.15 * hold, -0.25 * hold, 0.45 * hold, 0.35 * hold),
-                    DiveDirKind::Left => (0.30 * hold, -1.15 * hold, -0.25 * hold, 0.45 * hold, 0.35 * hold),
-                }
-            }
-            DivePhase::LandingRoll => {
-                // Smooth tuck-and-roll recovery back to upright (0 at phase_t = 1.0).
-                let fade = 1.0 - smoothstep(phase_t);
-                let tuck = smooth_pulse(phase_t);
-                let roll_dir = match dir_kind {
-                    DiveDirKind::Left => -1.0,
-                    _ => 1.0,
-                };
-                (
-                    0.75 * fade + 0.55 * tuck,
-                    roll_dir * 0.85 * tuck,
-                    -0.35 * fade,
-                    0.95 * tuck,
-                    0.25 * fade,
-                )
-            }
-            _ => return,
-        },
-        DiveStyle::CombatRoll => match phase {
-            DivePhase::Launching | DivePhase::Airborne => {
-                let s = smoothstep(phase_t);
-                let roll_sign = match dir_kind {
-                    DiveDirKind::Left => -1.0,
-                    DiveDirKind::Right => 1.0,
-                    _ => 0.65,
-                };
-                let fwd_sign = if dir_kind == DiveDirKind::Backward {
-                    -1.0
-                } else {
-                    1.0
-                };
-                (
-                    fwd_sign * 0.85 * s,
-                    roll_sign * 1.10 * s,
-                    -fwd_sign * 0.35 * s,
-                    0.95 * s,
-                    0.25 * s,
-                )
-            }
-            DivePhase::LandingRoll => {
-                let fade = 1.0 - smoothstep(phase_t);
-                let roll_sign = match dir_kind {
-                    DiveDirKind::Left => -1.0,
-                    DiveDirKind::Right => 1.0,
-                    _ => 0.5,
-                };
-                (0.55 * fade, roll_sign * 0.65 * fade, -0.20 * fade, 0.70 * fade, 0.15 * fade)
-            }
-            _ => return,
-        },
-    };
-
-    let mut dirty = Vec::with_capacity(12);
-    if let Some(i) = add_bone_euler(
-        &mut view,
-        skel,
-        skel_bones::SKEL_PELVIS,
-        pelvis_pitch,
-        0.0,
-        pelvis_roll,
-    ) {
-        dirty.push(i);
-    }
-    if let Some(i) = add_bone_euler(
-        &mut view,
-        skel,
-        skel_bones::SKEL_SPINE1,
-        spine_counter_pitch * 0.45,
-        0.0,
-        -pelvis_roll * 0.30,
-    ) {
-        dirty.push(i);
-    }
-    if let Some(i) = add_bone_euler(
-        &mut view,
-        skel,
-        skel_bones::SKEL_SPINE3,
-        spine_counter_pitch * 0.55,
-        0.0,
-        -pelvis_roll * 0.35,
-    ) {
-        dirty.push(i);
-    }
-    if let Some(i) = add_bone_euler(
-        &mut view,
-        skel,
-        skel_bones::SKEL_HEAD,
-        spine_counter_pitch * 0.40,
-        0.0,
-        -pelvis_roll * 0.25,
-    ) {
-        dirty.push(i);
-    }
-    // Legs trail or tuck depending on dive phase & direction.
-    if let Some(i) = add_bone_euler(&mut view, skel, skel_bones::SKEL_L_THIGH, -leg_tuck * 0.65, 0.0, 0.0) {
-        dirty.push(i);
-    }
-    if let Some(i) = add_bone_euler(&mut view, skel, skel_bones::SKEL_R_THIGH, -leg_tuck * 0.50, 0.0, 0.0) {
-        dirty.push(i);
-    }
-    if let Some(i) = add_bone_euler(&mut view, skel, skel_bones::SKEL_L_CALF, leg_tuck * 0.85, 0.0, 0.0) {
-        dirty.push(i);
-    }
-    if let Some(i) = add_bone_euler(&mut view, skel, skel_bones::SKEL_R_CALF, leg_tuck * 0.70, 0.0, 0.0) {
-        dirty.push(i);
-    }
-    // Right weapon arm stabilizes forward with subtle recoil kick when firing.
-    let recoil_pitch = -0.22 * recoil_env;
-    if let Some(i) = add_bone_euler(
-        &mut view,
-        skel,
-        skel_bones::SKEL_R_UPPER_ARM,
-        arm_lift + recoil_pitch * 0.5,
-        0.0,
-        -pelvis_roll * 0.25,
-    ) {
-        dirty.push(i);
-    }
-    if let Some(i) = add_bone_euler(
-        &mut view,
-        skel,
-        skel_bones::SKEL_R_FOREARM,
-        recoil_pitch * 0.7,
-        0.0,
-        0.0,
-    ) {
-        dirty.push(i);
-    }
-    if let Some(i) = add_bone_euler(
-        &mut view,
-        skel,
-        skel_bones::SKEL_R_HAND,
-        recoil_pitch,
-        0.0,
-        0.0,
-    ) {
-        dirty.push(i);
-    }
-
-    if !dirty.is_empty() {
-        view.propagate_bones(&dirty);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1110,7 +885,6 @@ struct ModState {
     active_weapon: Option<Weapon>,
     last_native_fired_ms: u32,
     last_custom_shot_ms: u64,
-    last_recoil_ms: u64,
     cached_weapon_cadence: (u32, u64, i32),
     /// The dive key as the player reads it (their binding, else the default).
     dive_key: String,
@@ -1118,8 +892,8 @@ struct ModState {
     dive_start_pos: Option<Vec3>,
     /// Last "jump without aim" log line (rate limit).
     last_jump_no_aim_log_ms: u64,
-    /// Path of the running dive.
-    guide: Option<DiveGuide>,
+    /// The running dive's jump.
+    flight: Option<Flight>,
 }
 
 impl ModState {
@@ -1136,12 +910,11 @@ impl ModState {
             active_weapon: None,
             last_native_fired_ms: 0,
             last_custom_shot_ms: 0,
-            last_recoil_ms: 0,
             cached_weapon_cadence: (0, 175, 45),
             dive_key: String::from(DEFAULT_KEY_DIVE_SHOOT),
             dive_start_pos: None,
             last_jump_no_aim_log_ms: 0,
-            guide: None,
+            flight: None,
         }
     }
 
@@ -1301,6 +1074,7 @@ const WHY_DISABLED: &str = "mod disabled in its menu";
 const WHY_INELIGIBLE: &str = "not on solid ground on foot (vehicle, water, falling or dead)";
 const WHY_BUSY: &str = "a dive is running or cooling down";
 const WHY_NO_PLAYER: &str = "no player ped";
+const WHY_NO_JUMP: &str = "the game's jump request was not found in this game version";
 
 /// Starts a dive; `Err` says why not.
 fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Result<(), &'static str> {
@@ -1323,6 +1097,14 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
     let weapon_in_hand = me.weapon_in_hand().ok().flatten();
     let last_fired = me.last_fired_ms().unwrap_or(0);
 
+    if !state.borrow_mut().sm.can_start(now_ms) {
+        return Err(WHY_BUSY);
+    }
+    // The dive is the game's own jump, carried along the dive direction.
+    if !request_game_jump(&me) {
+        return Err(WHY_NO_JUMP);
+    }
+
     let actions = {
         let mut st = state.borrow_mut();
         match st.sm.start(now_ms, dir, dir_kind, cfg) {
@@ -1330,7 +1112,6 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
                 st.active_weapon = weapon_in_hand;
                 st.last_native_fired_ms = last_fired;
                 st.last_custom_shot_ms = 0;
-                st.last_recoil_ms = 0;
                 act
             }
             Err(_) => return Err(WHY_BUSY),
@@ -1342,12 +1123,7 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
 
     let mut st = state.borrow_mut();
     st.dive_start_pos = me.position().ok();
-    st.guide = st.dive_start_pos.map(|start| DiveGuide {
-        start,
-        ground_offset: ground_below(g, &me, start).map(|z| start.z - z).unwrap_or(1.0),
-        done: 0.0,
-        blocked: false,
-    });
+    st.flight = Some(Flight { started_ms: now_ms, airborne: false, landed: false });
     apply_tick_actions(g, &me, &mut st, actions, now_ms);
     viper::log!(
         "dive-and-shoot v{MOD_VERSION}: started {} ({}) slow_mo={} power={}",
@@ -1383,7 +1159,6 @@ fn try_dive_shoot(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
     let native_fired = me.last_fired_ms().unwrap_or(0);
     if native_fired != 0 && native_fired != st.last_native_fired_ms {
         st.last_native_fired_ms = native_fired;
-        st.last_recoil_ms = now_ms;
         return;
     }
 
@@ -1442,7 +1217,6 @@ fn try_dive_shoot(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
         .shoot_bullet(muzzle, target, damage, weapon.hash(), owner)
     {
         st.last_custom_shot_ms = now_ms;
-        st.last_recoil_ms = now_ms;
     }
 }
 
@@ -1471,127 +1245,110 @@ fn apply_tick_actions(
         st.slow_mo_applied = false;
     }
 
-    // Move along the dive path. A one-off velocity (what 0.1.3 and earlier did) is cancelled by
-    // the game's on-foot locomotion within a frame or two, so the player stayed in place (measured:
-    // 0.0 m moved). The player is now placed on the path every tick, following the ground and
-    // stopping at walls, with the matching velocity so the motion carries on after the dive.
+    // Carry the game's own jump along the dive direction (velocity only, never a position).
     if act.phase.is_active() {
-        guide_step(g, me, st, now_ms);
+        fly_step(me, st, now_ms);
     }
 
     // Shoot while diving & rolling.
     if act.allow_shooting {
         try_dive_shoot(g, me, st, now_ms);
     }
-
-    // Procedural crSkeleton dive / combat-roll posture.
-    if act.phase.is_active() {
-        let recoil_elapsed = now_ms.saturating_sub(st.last_recoil_ms);
-        let recoil_env = if st.last_recoil_ms != 0 && recoil_elapsed < RECOIL_DURATION_MS {
-            smooth_pulse(recoil_elapsed as f32 / RECOIL_DURATION_MS as f32)
-        } else {
-            0.0
-        };
-        apply_dive_skeleton_pose(
-            me,
-            st.sm.style,
-            st.sm.dir_kind,
-            act.phase,
-            act.phase_progress,
-            recoil_env,
-        );
-    }
 }
 
-/// Planned travel of a dive `elapsed_ms` after it started: `(distance along the direction in m,
-/// lift above the start height in m, current horizontal speed in m/s)`. Real time, like the rest
-/// of the state machine. The flight covers most of the distance; the landing slides a little more.
-fn dive_path(style: DiveStyle, power: DivePower, elapsed_ms: u64) -> (f32, f32, f32) {
-    let (h_speed, z_speed) = power.launch_speeds(style);
-    let air_s = style.airborne_end_ms() as f32 / 1000.0;
-    let slide_s = (style.total_duration_ms() - style.airborne_end_ms()) as f32 / 1000.0;
-    // Peak height of a jump at z_speed (g = 9.8), flattened for the low roll.
-    let peak = match style {
-        DiveStyle::ShootdodgeDive => z_speed * z_speed / 19.6,
-        DiveStyle::CombatRoll => 0.12,
-    };
-    let fly = h_speed * air_s * 0.8;
-    let slide = h_speed * slide_s * 0.25;
-    let t = elapsed_ms as f32 / 1000.0;
-    if t < air_s {
-        let p = t / air_s;
-        // Starts at full speed and eases a little towards the landing.
-        let d = fly * (p * (1.2 - 0.2 * p));
-        let speed = fly / air_s * (1.2 - 0.4 * p);
-        (d, 4.0 * peak * p * (1.0 - p), speed)
-    } else {
-        let p = ((t - air_s) / slide_s.max(0.01)).clamp(0.0, 1.0);
-        // Decelerating slide: d = slide * (1 - (1 - p)^2).
-        let d = fly + slide * (1.0 - (1.0 - p) * (1.0 - p));
-        let speed = 2.0 * slide / slide_s.max(0.01) * (1.0 - p);
-        (d, 0.0, speed)
+/// The game's jump request `Ped_RequestJumpEx(ped, &flags, target, target word)` (game
+/// 0x142FE8830). With no target the game computes one from the ped, and the word 0x200 keeps the
+/// standing-jump clip. Measured 2026-12-12 on the headless game: it starts the real jump task
+/// (type 437, in the motion tree) even while the player aims a gun; the gun task yields during
+/// the hop and comes back on landing. The game ignores velocity set on a ped on the ground, but
+/// keeps velocity set during the jump: that is what moves the dive.
+const REQUEST_JUMP_EX_RVA: u32 = 0x02FE_8830;
+const REQUEST_JUMP_EX_SIG: [u8; 14] = [0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xF8, 0x01, 0x00, 0x00, 0x48, 0x89, 0xD3];
+
+#[cfg(not(test))]
+fn request_game_jump(me: &Ped<'_>) -> bool {
+    let at = game_addr(REQUEST_JUMP_EX_RVA);
+    let Some(r) = sys::query(at) else { return false };
+    if !r.readable() || at + REQUEST_JUMP_EX_SIG.len() > r.base + r.size {
+        return false;
     }
+    // SAFETY: committed and readable (checked above).
+    let code = unsafe { core::slice::from_raw_parts(at as *const u8, REQUEST_JUMP_EX_SIG.len()) };
+    if code != REQUEST_JUMP_EX_SIG {
+        return false;
+    }
+    let ped = me.entity().address();
+    if ped == 0 {
+        return false;
+    }
+    let flags = 0u32;
+    // SAFETY: prologue verified; `ped` is the live player CPed and this runs on the game thread.
+    unsafe {
+        let f: extern "C" fn(usize, *const u32, usize, u32) -> usize = core::mem::transmute(at);
+        f(ped, &flags, 0, 0x200);
+    }
+    true
 }
 
-/// Where a running dive started and how far it has got.
+#[cfg(test)]
+fn request_game_jump(_me: &Ped<'_>) -> bool {
+    false
+}
+
+/// A running dive's flight: the game's jump, pushed along the dive direction.
 #[derive(Clone, Copy, Debug)]
-struct DiveGuide {
-    start: Vec3,
-    /// Height of the ped's position above the ground at the start.
-    ground_offset: f32,
-    /// Distance travelled so far (stops growing at a wall).
-    done: f32,
-    blocked: bool,
+struct Flight {
+    started_ms: u64,
+    /// The game took the launch velocity (the jump is under way).
+    airborne: bool,
+    /// The jump ended: the game zeroed the push (landed, or hit a wall).
+    landed: bool,
 }
 
-fn ground_below(g: &Game<'_>, me: &Ped<'_>, at: Vec3) -> Option<f32> {
-    g.raycast(
-        at + Vec3::new(0.0, 0.0, 1.2),
-        at - Vec3::new(0.0, 0.0, 4.0),
-        Hits::MAP | Hits::OBJECTS | Hits::VEHICLES,
-        Some(&me.entity()),
-    )
-    .ok()
-    .flatten()
-    .map(|hit| hit.position.z)
-}
+/// The jump's wind-up takes ~0.5 s of game time, so ~1 s at 50% slow motion; give it this long
+/// (real time) to leave the ground before giving up.
+const JUMP_START_TIMEOUT_MS: u64 = 1_600;
+/// A flight that hasn't landed by then (real time) is let go.
+const FLIGHT_MAX_MS: u64 = 3_500;
 
-fn guide_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
-    let Some(mut gd) = st.guide else { return };
-    let elapsed = now_ms.saturating_sub(st.sm.started_ms);
-    let (want, lift, speed) = dive_path(st.sm.style, st.sm.power, elapsed);
+fn fly_step(me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
+    let Some(mut f) = st.flight else { return };
+    if f.landed {
+        return;
+    }
+    let (h_speed, up_speed) = st.sm.power.launch_speeds(st.sm.style);
     let dir = Vec3::new(st.sm.dir.x, st.sm.dir.y, 0.0);
-    let Ok(cur) = me.position() else { return };
-    if !gd.blocked && want > gd.done {
-        // Wall check at chest height from where the ped is to where it should be, plus a margin.
-        let step = want - gd.done;
-        let from = cur + Vec3::new(0.0, 0.0, 0.3);
-        let to = from + dir * (step + 0.45);
-        let hit = g
-            .raycast(from, to, Hits::MAP | Hits::OBJECTS | Hits::VEHICLES, Some(&me.entity()))
-            .ok()
-            .flatten();
-        if let Some(h) = hit {
-            let room = (h.position - from).dot(dir) - 0.45;
-            gd.done += room.clamp(0.0, step);
-            gd.blocked = true;
+    if now_ms.saturating_sub(f.started_ms) > FLIGHT_MAX_MS {
+        f.landed = true;
+        st.flight = Some(f);
+        return;
+    }
+    let v = me.velocity().unwrap_or(Vec3::ZERO);
+    let along = v.x * dir.x + v.y * dir.y;
+    if !f.airborne {
+        if along > 0.5 * h_speed {
+            f.airborne = true;
+        } else if now_ms.saturating_sub(f.started_ms) > JUMP_START_TIMEOUT_MS {
+            viper::log!("dive-and-shoot v{MOD_VERSION}: the game did not start a jump; no dive");
+            f.landed = true;
+            st.flight = Some(f);
+            return;
         } else {
-            gd.done = want;
+            // Launch: the game keeps it only once its jump has started (a tick or two).
+            let _ = me.set_velocity(dir * h_speed + Vec3::new(0.0, 0.0, up_speed));
+            st.flight = Some(f);
+            return;
         }
     }
-    let flat = gd.start + dir * gd.done;
-    // Follow the ground (slopes, kerbs, steps down); with no ground in reach keep the start height.
-    let base_z = ground_below(g, me, flat)
-        .map(|z| z + gd.ground_offset)
-        .filter(|z| (z - gd.start.z).abs() < 3.0)
-        .unwrap_or(gd.start.z);
-    let target = Vec3::new(flat.x, flat.y, base_z + lift);
-    if !gd.blocked || (target - cur).length() > 0.05 {
-        let _ = me.set_position(target);
+    if along < 0.35 * h_speed {
+        // Landed (or stopped by a wall): the game owns the ped again.
+        f.landed = true;
+        st.flight = Some(f);
+        return;
     }
-    let v = if gd.blocked { Vec3::ZERO } else { dir * speed };
-    let _ = me.set_velocity(Vec3::new(v.x, v.y, 0.0));
-    st.guide = Some(gd);
+    // Keep the horizontal speed; gravity keeps the vertical one.
+    let _ = me.set_velocity(Vec3::new(dir.x * h_speed, dir.y * h_speed, v.z));
+    st.flight = Some(f);
 }
 
 fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
@@ -1632,17 +1389,25 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         }
 
         let mut st = state.borrow_mut();
+        // The dive lasts as long as the game's jump: until it lands, the state machine stays in
+        // its airborne phase (slow motion and shooting go on).
+        if st.flight.is_some_and(|f| !f.landed) {
+            let hold_at = st.sm.style.airborne_end_ms().saturating_sub(TICK_INTERVAL_MS * 2);
+            if now_ms.saturating_sub(st.sm.started_ms) > hold_at {
+                st.sm.started_ms = now_ms.saturating_sub(hold_at);
+            }
+        }
         let act = st.sm.tick(now_ms);
         apply_tick_actions(g, &me, &mut st, act, now_ms);
         if !st.sm.is_active() {
             if let (Some(from), Ok(to)) = (st.dive_start_pos.take(), me.position()) {
                 let d = to - from;
-                let blocked = st.guide.take().is_some_and(|gd| gd.blocked);
+                let flew = st.flight.take().is_some_and(|f| f.airborne);
                 viper::log!(
                     "dive-and-shoot v{MOD_VERSION}: dive ended, moved {:.1} m (up {:.1} m){}",
                     Vec3::new(d.x, d.y, 0.0).distance(Vec3::ZERO),
                     d.z,
-                    if blocked { ", stopped at a wall" } else { "" }
+                    if flew { "" } else { ", the jump never started" }
                 );
             }
         }
@@ -2208,30 +1973,6 @@ mod tests {
         let (cfg2, _) = Config::parse(&updated);
         assert_eq!(cfg2.get("keys.menu"), Some("F7"));
         assert_eq!(cfg2.get("keys.dive_shoot"), Some(DEFAULT_KEY_DIVE_SHOOT));
-    }
-
-    #[test]
-    fn dive_path_moves_forward_and_lands() {
-        for style in [DiveStyle::ShootdodgeDive, DiveStyle::CombatRoll] {
-            let (d0, l0, s0) = dive_path(style, DivePower::Normal, 0);
-            assert!(d0.abs() < 1e-4 && l0.abs() < 1e-4 && s0 > 5.0);
-            let mut prev = 0.0;
-            for ms in (0..=style.total_duration_ms()).step_by(16) {
-                let (d, lift, _) = dive_path(style, DivePower::Normal, ms);
-                assert!(d + 1e-4 >= prev, "{style:?} goes back at {ms}");
-                assert!(lift >= -1e-4 && lift < 0.8);
-                prev = d;
-            }
-            let (end, lift_end, speed_end) = dive_path(style, DivePower::Normal, style.total_duration_ms());
-            assert!(lift_end.abs() < 1e-4 && speed_end.abs() < 1e-3);
-            match style {
-                DiveStyle::ShootdodgeDive => assert!((4.0..7.0).contains(&end), "dive {end}"),
-                DiveStyle::CombatRoll => assert!((1.8..4.0).contains(&end), "roll {end}"),
-            }
-        }
-        let short = dive_path(DiveStyle::ShootdodgeDive, DivePower::Short, 2_000).0;
-        let long = dive_path(DiveStyle::ShootdodgeDive, DivePower::Long, 2_000).0;
-        assert!(short < long);
     }
 
     #[test]
