@@ -63,6 +63,8 @@ static POSE_START_DROP_BITS: AtomicU32 = AtomicU32::new(0);
 static POSE_TARGET_DROP_BITS: AtomicU32 = AtomicU32::new(0);
 static POSE_START_MS: AtomicU64 = AtomicU64::new(0);
 static POSE_DUR_MS: AtomicU64 = AtomicU64::new(100);
+/// Subtle rigid-body lateral crawl sway (rad, capped to `±0.05 rad`) while crawling prone.
+static CRAWL_SWAY_BITS: AtomicU32 = AtomicU32::new(0);
 
 /// Telemetry counters for diagnostics & headless live verification.
 static APPLIED_FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -220,11 +222,12 @@ unsafe fn wr<T>(addr: usize, val: T) {
 ///
 /// Strictly preserves all inter-bone distances (`||p'_i - p'_j|| == ||p_i - p_j||` within `1e-5`)
 /// and never modifies bone scales — zero morphing, zero stretching, zero shearing.
-pub unsafe fn apply_rigid_pose_to_buffer(
+pub unsafe fn apply_rigid_pose_to_buffer_with_sway(
     buf: usize,
     active: usize,
     axis_local: [f32; 3],
     sample: RigidPoseSample,
+    crawl_sway_rad: f32,
 ) -> bool {
     if buf == 0 || active == 0 || active > MAX_ACTIVE_BONES {
         return false;
@@ -232,11 +235,22 @@ pub unsafe fn apply_rigid_pose_to_buffer(
     if !sample.angle_rad.is_finite() || !sample.drop_z.is_finite() {
         return false;
     }
-    if sample.angle_rad.abs() <= 1e-4 && sample.drop_z.abs() <= 1e-4 {
+    let sway = if crawl_sway_rad.is_finite() {
+        crawl_sway_rad.clamp(-0.08, 0.08)
+    } else {
+        0.0
+    };
+    if sample.angle_rad.abs() <= 1e-4 && sample.drop_z.abs() <= 1e-4 && sway.abs() <= 1e-4 {
         return false;
     }
 
-    let q_rot = quat_from_axis_angle(axis_local, sample.angle_rad);
+    let q_base = quat_from_axis_angle(axis_local, sample.angle_rad);
+    let q_rot = if sway.abs() > 1e-4 {
+        let q_sway = quat_from_axis_angle([0.0, 1.0, 0.0], sway);
+        quat_normalize(quat_mul(q_sway, q_base))
+    } else {
+        q_base
+    };
     let pivot = [0.0f32, 0.0f32, ROLL_PIVOT_Z];
     let obj_base = buf + (active + 1) * nm::TRANSFORM_V_SIZE;
 
@@ -262,6 +276,21 @@ pub unsafe fn apply_rigid_pose_to_buffer(
         unsafe { wr(addr, xform) };
     }
     true
+}
+
+/// Applies a pure orthonormal rigid-body rotation + vertical offset to every active bone's
+/// `m_Object` transform in `crSkeleton::m_Buffer`.
+///
+/// Strictly preserves all inter-bone distances (`||p'_i - p'_j|| == ||p_i - p_j||` within `1e-5`)
+/// and never modifies bone scales — zero morphing, zero stretching, zero shearing.
+#[cfg(test)]
+pub unsafe fn apply_rigid_pose_to_buffer(
+    buf: usize,
+    active: usize,
+    axis_local: [f32; 3],
+    sample: RigidPoseSample,
+) -> bool {
+    unsafe { apply_rigid_pose_to_buffer_with_sway(buf, active, axis_local, sample, 0.0) }
 }
 
 // ---------------------------------------------------------------------------
@@ -336,7 +365,12 @@ extern "C" fn skel_update_hook(skel: usize, a2: usize, a3: usize, a4: usize) -> 
         if !plausible(buf) || active_raw <= 0 {
             return ret;
         }
-        if apply_rigid_pose_to_buffer(buf, active_raw as usize, axis, sample) {
+        let sway = if mode == MODE_SHOOTDODGE_POSE {
+            f32::from_bits(CRAWL_SWAY_BITS.load(Ordering::Relaxed))
+        } else {
+            0.0
+        };
+        if apply_rigid_pose_to_buffer_with_sway(buf, active_raw as usize, axis, sample, sway) {
             APPLIED_FRAMES.fetch_add(1, Ordering::Relaxed);
             let prev = f32::from_bits(PEAK_ANGLE_BITS.load(Ordering::Relaxed));
             if sample.angle_rad.abs() > prev {
@@ -513,6 +547,7 @@ pub fn start_shootdodge_pose(
     POSE_TARGET_DROP_BITS.store(target_drop_z.to_bits(), Ordering::Relaxed);
     POSE_START_MS.store(now, Ordering::Relaxed);
     POSE_DUR_MS.store(blend_ms.max(16), Ordering::Relaxed);
+    CRAWL_SWAY_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     APPLIED_FRAMES.store(0, Ordering::Relaxed);
     PEAK_ANGLE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     TARGET_SKEL.store(skel, Ordering::Relaxed);
@@ -569,10 +604,21 @@ pub fn refresh_target_skeleton(me: &Ped<'_>) {
     }
 }
 
+/// Sets subtle rigid-body crawl sway (`±0.045 rad` max) while crawling prone on the ground.
+pub fn set_crawl_sway(sway_rad: f32) {
+    let clamped = if sway_rad.is_finite() {
+        sway_rad.clamp(-0.06, 0.06)
+    } else {
+        0.0
+    };
+    CRAWL_SWAY_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
 /// Immediately disarms the rigid-body pose hook and returns `(applied_frames, peak_deg)`.
 pub fn clear_with_stats() -> (u64, f32) {
     MODE.store(MODE_INACTIVE, Ordering::Release);
     TARGET_SKEL.store(0, Ordering::Relaxed);
+    CRAWL_SWAY_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     let frames = APPLIED_FRAMES.load(Ordering::Relaxed);
     let peak_deg = f32::from_bits(PEAK_ANGLE_BITS.load(Ordering::Relaxed)) * (180.0 / PI);
     (frames, peak_deg)

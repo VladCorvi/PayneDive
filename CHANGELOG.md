@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.15
+
+- **New: Prone Crawling & Shooting on the Ground!**
+  - After landing from a Shootdodge Dive into **Prone Ground Shooting**, push **Left Stick / WASD** while holding **Aim (`L2 / LT / RMB`)** or **Fire (`R2 / RT / LMB`)** to smoothly **crawl along the ground** (`~1.05 m/s`, camera-relative in any direction) while sweeping **360 degrees** and firing real rounds (`CWeapon_FireFromArgs`)!
+  - Raycast-guarded against walls, vehicles, steep steps (`> 0.35 m`), and ledges/drop-offs (`> 0.75 m`) with smooth ground-height snapping so you never clip into floors or walls.
+  - Added subtle pure rigid-body lateral crawl sway (`±2.4°`, bone-length invariant within `1e-5 m` — zero morphing!).
+  - Crawling while holding Aim or Fire never accidentally triggers the move-exit stand-up (strong movement only exits prone when neither Aim nor Fire is held, or immediately on Jump/Sprint tap).
+
 ## v0.1.14
 
 - **New: Confident Max Payne 3 Shootdodge + Stay-Prone Ground Aim & Shoot!**

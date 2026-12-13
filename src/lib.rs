@@ -128,8 +128,17 @@ const SLOWMO_RAMP_OUT_MS: u64 = 240;
 const PRONE_SLOWMO_RAMP_MS: u64 = 220;
 const PRONE_GRACE_MS: u64 = 450;
 const PRONE_MOVE_EXIT_MS: u64 = 350;
-const MAX_PRONE_REAL_MS: u64 = 12_000;
+const MAX_PRONE_REAL_MS: u64 = 18_000;
 const STANDUP_DURATION_MS: u64 = 260;
+
+// Prone ground-crawling kinematics & safety guards (raycast-verified, zero wall/ledge clipping).
+const PRONE_CRAWL_SPEED_MPS: f32 = 1.05;
+const PRONE_CRAWL_DEADZONE: f32 = 0.18;
+const PRONE_CRAWL_WALL_CLEARANCE_M: f32 = 0.65;
+const PRONE_CRAWL_MAX_STEP_UP_M: f32 = 0.35;
+const PRONE_CRAWL_MAX_DROP_M: f32 = 0.75;
+/// Subtle rigid-body lateral sway (rad, ~2.4 deg) while actively crawling on the ground.
+const PRONE_CRAWL_SWAY_RAD: f32 = 0.042;
 const IFRAME_DURATION_MS: u64 = 350;
 const COOLDOWN_DURATION_MS: u64 = 450;
 /// Hard real-time safety cap (ms) for airborne launch/flight phases so slow-mo always restores.
@@ -462,6 +471,84 @@ impl DivePower {
     }
 }
 
+/// Computes camera-relative horizontal crawl velocity (`m/s`) while lying prone on the ground.
+/// Returns `None` inside [`PRONE_CRAWL_DEADZONE`]; scales smoothly up to [`PRONE_CRAWL_SPEED_MPS`].
+fn compute_prone_crawl_velocity(cam_yaw: f32, move_lr: f32, move_ud: f32) -> Option<Vec3> {
+    if !cam_yaw.is_finite() {
+        return None;
+    }
+    let right_in = if move_lr.is_finite() {
+        move_lr.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let fwd_in = if move_ud.is_finite() {
+        (-move_ud).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let mag = Vec3::new(right_in, fwd_in, 0.0).length();
+    if !mag.is_finite() || mag < PRONE_CRAWL_DEADZONE {
+        return None;
+    }
+    let scale = mag.min(1.0) * PRONE_CRAWL_SPEED_MPS / mag;
+    let [right, fwd, _] = math::basis(cam_yaw);
+    let vx = (right.x * right_in + fwd.x * fwd_in) * scale;
+    let vy = (right.y * right_in + fwd.y * fwd_in) * scale;
+    if vx.is_finite() && vy.is_finite() {
+        Some(Vec3::new(vx, vy, 0.0))
+    } else {
+        None
+    }
+}
+
+/// Validates a single raycast-checked prone crawl micro-step against walls, steep rises, and ledges,
+/// snapping `z` smoothly to the target ground height while preserving the ped's capsule clearance.
+fn validate_prone_crawl_step(
+    cur_pos: Vec3,
+    cur_ground_z: f32,
+    delta_xy: Vec3,
+    wall_hit: bool,
+    next_ground_z: Option<f32>,
+) -> Option<Vec3> {
+    if wall_hit
+        || !cur_pos.x.is_finite()
+        || !cur_pos.y.is_finite()
+        || !cur_pos.z.is_finite()
+        || !cur_ground_z.is_finite()
+        || !delta_xy.x.is_finite()
+        || !delta_xy.y.is_finite()
+    {
+        return None;
+    }
+    let ngz = next_ground_z?;
+    if !ngz.is_finite() {
+        return None;
+    }
+    let dz = ngz - cur_ground_z;
+    if dz > PRONE_CRAWL_MAX_STEP_UP_M || dz < -PRONE_CRAWL_MAX_DROP_M {
+        return None;
+    }
+    let clearance = (cur_pos.z - cur_ground_z).clamp(0.75, 1.08);
+    Some(Vec3::new(
+        cur_pos.x + delta_xy.x,
+        cur_pos.y + delta_xy.y,
+        ngz + clearance,
+    ))
+}
+
+/// Computes a subtle, zero-morph rigid-body lateral crawl sway (rad) driven by distance crawled.
+fn compute_crawl_sway_rad(crawl_dist_m: f32, crawling: bool) -> f32 {
+    if !crawling || !crawl_dist_m.is_finite() || crawl_dist_m <= 0.0 {
+        return 0.0;
+    }
+    // ~1.35 crawl cycles per meter (~1.4 Hz at 1.05 m/s).
+    let phase = crawl_dist_m * (core::f32::consts::TAU * 1.35);
+    let q = roll_anim::quat_from_axis_angle([0.0, 0.0, 1.0], phase * 2.0);
+    // `q[2]` is `sin(phase)` for unit rotation around +Z by `2 * phase`.
+    q[2] * PRONE_CRAWL_SWAY_RAD
+}
+
 /// Wraps an angle in radians into `(-PI, PI]`.
 fn wrap_angle_pi(mut a: f32) -> f32 {
     if !a.is_finite() {
@@ -717,8 +804,6 @@ impl DivePhase {
 struct ProneInput {
     /// Player is holding Aim (`L2/LT/RMB`) or Fire (`R2/RT/LMB`).
     holding_aim_or_fire: bool,
-    /// Player is actively holding Fire (`R2/RT/LMB`).
-    holding_fire: bool,
     /// Player tapped an explicit get-up trigger (Jump or Sprint).
     exit_pressed: bool,
     /// Player is pushing movement strongly (`|move| > 0.65`) to run out of prone.
@@ -899,7 +984,9 @@ impl DiveStateMachine {
                 let prone_elapsed = now_ms.saturating_sub(self.prone_started_ms);
                 self.prone_hold_ms = prone_elapsed;
 
-                if prone_in.strong_move && !prone_in.holding_fire {
+                // Crawling while holding Aim or Fire must NEVER trigger the move-exit stand-up!
+                // Only count strong movement toward standing up when neither Aim nor Fire is held.
+                if prone_in.strong_move && !prone_in.holding_aim_or_fire {
                     self.prone_move_hold_ms = self.prone_move_hold_ms.saturating_add(dt_real);
                 } else {
                     self.prone_move_hold_ms = 0;
@@ -1480,6 +1567,8 @@ struct ModState {
     dive_fire_src: &'static str,
     dive_last_wep_hash: u32,
     dive_pose_stage: u8,
+    dive_crawl_m: f32,
+    last_crawl_ms: u64,
     cached_weapon_cadence: (u32, u64, i32),
     /// The dive key as the player reads it (their binding, else the default).
     dive_key: String,
@@ -1519,6 +1608,8 @@ impl ModState {
             dive_fire_src: "none",
             dive_last_wep_hash: 0,
             dive_pose_stage: 0,
+            dive_crawl_m: 0.0,
+            last_crawl_ms: 0,
             cached_weapon_cadence: (0, 175, 45),
             dive_key: String::from(DEFAULT_KEY_DIVE_SHOOT),
             dive_start_pos: None,
@@ -1848,6 +1939,8 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
                 st.dive_fire_src = "none";
                 st.dive_last_wep_hash = weapon_in_hand.map_or(0, Weapon::hash);
                 st.dive_pose_stage = 0;
+                st.dive_crawl_m = 0.0;
+                st.last_crawl_ms = now_ms;
                 st.last_engine = engine_tag;
                 st.last_roll_stats = (0, 0.0);
                 act
@@ -2021,9 +2114,9 @@ fn apply_tick_actions(
         st.slow_mo_applied = false;
     }
 
-    // Advance balanced horizontal flight, rigid pose blending, and 360-degree prone aim tracking.
+    // Advance balanced horizontal flight, rigid pose blending, prone crawling, and 360 aim tracking.
     if act.phase.is_active() {
-        fly_step(g, me, st);
+        fly_step(g, me, st, now_ms);
     }
 
     // Shoot while diving, prone on the ground, and rolling.
@@ -2487,7 +2580,7 @@ struct Flight {
     max_dz: f32,
 }
 
-fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState) {
+fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
     let Some(mut f) = st.flight else { return };
     if let (Some(start), Ok(pos)) = (st.dive_start_pos, me.position()) {
         let dz = pos.z - start.z;
@@ -2570,6 +2663,7 @@ fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState) {
         DivePhase::ProneShooting => {
             if st.dive_pose_stage < 1 {
                 st.dive_pose_stage = 1;
+                st.last_crawl_ms = now_ms;
                 roll_anim::transition_shootdodge_pose(
                     me,
                     SHOOTDODGE_PRONE_ANGLE_RAD,
@@ -2577,12 +2671,51 @@ fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState) {
                     150,
                 );
             }
-            // Plant solidly on the ground (zero sliding or ragdoll flop) while aiming 360 degrees.
-            let _ = me.set_velocity(Vec3::new(0.0, 0.0, v.z.min(0.0)));
+            // Smooth raycast-guarded prone crawling via Left Stick / WASD while aiming & shooting!
+            let dt_ms = now_ms.saturating_sub(st.last_crawl_ms).clamp(8, 60);
+            st.last_crawl_ms = now_ms;
+            let move_lr = controls::value(g, controls::MOVE_LR);
+            let move_ud = controls::value(g, controls::MOVE_UD);
+            let mut crawled = false;
+            if let (Some(crawl_vel), Ok(cur_pos)) = (
+                compute_prone_crawl_velocity(cam.rotation.yaw, move_lr, move_ud),
+                me.position(),
+            ) {
+                let speed = crawl_vel.length();
+                if speed > 1e-3 {
+                    let crawl_dir = Vec3::new(crawl_vel.x / speed, crawl_vel.y / speed, 0.0);
+                    let dt_s = dt_ms as f32 * 0.001;
+                    let step_xy = Vec3::new(crawl_vel.x * dt_s, crawl_vel.y * dt_s, 0.0);
+                    let wall_hit = wall_ahead_dist(g, me, cur_pos, crawl_dir, PRONE_CRAWL_WALL_CLEARANCE_M);
+                    let cur_gz = ground_z_below(g, me, cur_pos);
+                    let next_probe = Vec3::new(cur_pos.x + step_xy.x, cur_pos.y + step_xy.y, cur_pos.z);
+                    let next_gz = ground_z_below(g, me, next_probe);
+                    if let (Some(cgz), Some(next_pos)) = (
+                        cur_gz,
+                        cur_gz.and_then(|gz| {
+                            validate_prone_crawl_step(cur_pos, gz, step_xy, wall_hit, next_gz)
+                        }),
+                    ) {
+                        let _ = cgz;
+                        if me.entity().set_position(next_pos).is_ok() {
+                            let _ = me.set_velocity(Vec3::new(crawl_vel.x, crawl_vel.y, 0.0));
+                            st.dive_crawl_m += step_xy.length();
+                            roll_anim::set_crawl_sway(compute_crawl_sway_rad(st.dive_crawl_m, true));
+                            crawled = true;
+                        }
+                    }
+                }
+            }
+            if !crawled {
+                roll_anim::set_crawl_sway(0.0);
+                // Plant solidly on the ground (zero sliding or ragdoll flop) while aiming 360 degrees.
+                let _ = me.set_velocity(Vec3::new(0.0, 0.0, v.z.min(0.0)));
+            }
             st.flight = Some(f);
             return;
         }
         DivePhase::StandUp => {
+            roll_anim::set_crawl_sway(0.0);
             if st.dive_pose_stage < 2 {
                 st.dive_pose_stage = 2;
                 roll_anim::transition_shootdodge_pose(me, 0.0, 0.0, STANDUP_DURATION_MS);
@@ -2642,12 +2775,25 @@ fn wall_ahead(g: &Game<'_>, me: &Ped<'_>, dir: Vec3) -> bool {
     let Ok(pos) = me.position() else {
         return false;
     };
-    let start = pos + Vec3::new(0.0, 0.0, 0.35);
-    let end = start + Vec3::new(dir.x * 0.65, dir.y * 0.65, 0.0);
+    wall_ahead_dist(g, me, pos, dir, 0.65)
+}
+
+fn wall_ahead_dist(g: &Game<'_>, me: &Ped<'_>, pos: Vec3, dir: Vec3, dist: f32) -> bool {
+    let start = pos + Vec3::new(0.0, 0.0, 0.30);
+    let end = start + Vec3::new(dir.x * dist, dir.y * dist, 0.0);
     g.raycast(start, end, Hits::MAP | Hits::OBJECTS | Hits::VEHICLES, Some(&me.entity()))
         .ok()
         .flatten()
         .is_some()
+}
+
+fn ground_z_below(g: &Game<'_>, me: &Ped<'_>, pos: Vec3) -> Option<f32> {
+    let start = pos + Vec3::new(0.0, 0.0, 0.45);
+    let end = pos - Vec3::new(0.0, 0.0, 2.5);
+    g.raycast(start, end, Hits::MAP | Hits::OBJECTS | Hits::VEHICLES, Some(&me.entity()))
+        .ok()
+        .flatten()
+        .map(|hit| hit.position.z)
 }
 
 fn read_prone_input(g: &Game<'_>, natives: &mut Natives) -> ProneInput {
@@ -2665,7 +2811,6 @@ fn read_prone_input(g: &Game<'_>, natives: &mut Natives) -> ProneInput {
     let move_mag_sq = lr * lr + ud * ud;
     ProneInput {
         holding_aim_or_fire: aim_held || fire.active,
-        holding_fire: fire.active,
         exit_pressed,
         strong_move: move_mag_sq > 0.65 * 0.65,
     }
@@ -2722,12 +2867,13 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                 let d = to - from;
                 let max_dz = flight.map_or(0.0, |f| f.max_dz);
                 viper::log!(
-                    "dive-and-shoot v{MOD_VERSION}: {} ended (engine={}, pose_frames={}, peak_deg={:.1}, prone_ms={}), moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={} [air={} ground={} cw={} fb={} att={}], max_rt={:.2}, dis_atk={:.2}, fire_src={}, wep={:#x})",
+                    "dive-and-shoot v{MOD_VERSION}: {} ended (engine={}, pose_frames={}, peak_deg={:.1}, prone_ms={}, crawl={:.2}m), moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={} [air={} ground={} cw={} fb={} att={}], max_rt={:.2}, dis_atk={:.2}, fire_src={}, wep={:#x})",
                     st.sm.style.label(),
                     st.last_engine,
                     st.last_roll_stats.0,
                     st.last_roll_stats.1,
                     st.sm.prone_hold_ms(),
+                    st.dive_crawl_m,
                     Vec3::new(d.x, d.y, 0.0).distance(Vec3::ZERO),
                     max_dz,
                     d.z,
@@ -2941,7 +3087,7 @@ impl DiveShootMenu {
                 .detail(cfg.style.label())
                 .description("Shootdodge Dive (horizontal dive + prone shooting) or Combat Roll (360 tuck roll)"),
             Row::toggle("Ground Shooting After Dive", cfg.ground_shoot)
-                .description("Stay prone aiming & shooting after Shootdodge while holding Aim or Fire"),
+                .description("Stay prone crawling, aiming & shooting after Shootdodge while holding Aim or Fire"),
             Row::action("Dive Slow-Mo")
                 .detail(cfg.slow_mo.label())
                 .description("Bullet-time slow motion during dive (40%/30%/Off, always restores 1.0x)"),
@@ -3387,7 +3533,6 @@ mod tests {
         };
         let hold_aim_fire = ProneInput {
             holding_aim_or_fire: true,
-            holding_fire: true,
             exit_pressed: false,
             strong_move: false,
         };
@@ -3441,7 +3586,6 @@ mod tests {
         };
         let hold = ProneInput {
             holding_aim_or_fire: true,
-            holding_fire: false,
             exit_pressed: false,
             strong_move: false,
         };
@@ -3454,22 +3598,107 @@ mod tests {
         let jumped = sm1.tick_with_input(780, ProneInput { exit_pressed: true, ..hold });
         assert_eq!(jumped.phase, DivePhase::StandUp);
 
-        // 2. Strong stick hold without firing exits after PRONE_MOVE_EXIT_MS.
+        // 2. Crawling (strong stick) WHILE holding Aim or Fire NEVER triggers stand-up!
         let mut sm2 = DiveStateMachine::default();
         sm2.start(100, Vec3::new(0.0, 1.0, 0.0), DiveDirKind::Forward, cfg).unwrap();
         let _ = advance_ticks_with(&mut sm2, 100, 760, 20, hold);
-        let move_in = ProneInput { strong_move: true, ..hold };
-        let still = advance_ticks_with(&mut sm2, 760, 1_060, 20, move_in);
-        assert_eq!(still.phase, DivePhase::ProneShooting);
-        let exited = advance_ticks_with(&mut sm2, 1_060, 1_160, 20, move_in);
+        let crawl_aim = ProneInput { strong_move: true, ..hold };
+        let still_crawling = advance_ticks_with(&mut sm2, 760, 2_760, 20, crawl_aim);
+        assert_eq!(still_crawling.phase, DivePhase::ProneShooting);
+        assert!(still_crawling.allow_shooting);
+
+        // 3. Strong stick hold when NOT holding Aim or Fire exits during grace after PRONE_MOVE_EXIT_MS.
+        let mut sm2b = DiveStateMachine::default();
+        sm2b.start(100, Vec3::new(0.0, 1.0, 0.0), DiveDirKind::Forward, cfg).unwrap();
+        let _ = advance_ticks_with(&mut sm2b, 100, 760, 20, hold);
+        let move_no_aim = ProneInput {
+            holding_aim_or_fire: false,
+            exit_pressed: false,
+            strong_move: true,
+        };
+        let exited = advance_ticks_with(&mut sm2b, 760, 1_160, 20, move_no_aim);
         assert_eq!(exited.phase, DivePhase::StandUp);
 
-        // 3. Safety cap MAX_PRONE_REAL_MS always exits even if Aim/Fire held forever.
+        // 4. Safety cap MAX_PRONE_REAL_MS always exits even if Aim/Fire held forever.
         let mut sm3 = DiveStateMachine::default();
         sm3.start(100, Vec3::new(0.0, 1.0, 0.0), DiveDirKind::Forward, cfg).unwrap();
         let _ = advance_ticks_with(&mut sm3, 100, 760, 20, hold);
         let capped = advance_ticks_with(&mut sm3, 760, 760 + MAX_PRONE_REAL_MS + 40, 100, hold);
         assert!(matches!(capped.phase, DivePhase::StandUp | DivePhase::Cooldown));
+    }
+
+    #[test]
+    fn prone_crawl_velocity_and_wall_ledge_validation() {
+        // Deadzone returns None.
+        assert!(compute_prone_crawl_velocity(0.0, 0.05, -0.05).is_none());
+
+        // Forward crawl (north, cam_yaw=0, move_ud=-1) moves at PRONE_CRAWL_SPEED_MPS along +Y.
+        let fwd = compute_prone_crawl_velocity(0.0, 0.0, -1.0).expect("forward crawl");
+        assert_vec_near(fwd, Vec3::new(0.0, PRONE_CRAWL_SPEED_MPS, 0.0), 1e-4);
+
+        // Diagonal crawl magnitude is capped at PRONE_CRAWL_SPEED_MPS (never 1.41x faster).
+        let diag = compute_prone_crawl_velocity(0.0, 1.0, -1.0).expect("diag crawl");
+        assert!((diag.length() - PRONE_CRAWL_SPEED_MPS).abs() < 1e-4);
+
+        // Rotated camera (+PI/2 = west): forward is (-1, 0, 0), right is (0, 1, 0).
+        let west_fwd = compute_prone_crawl_velocity(FRAC_PI_2, 0.0, -1.0).expect("west crawl");
+        assert_vec_near(west_fwd, Vec3::new(-PRONE_CRAWL_SPEED_MPS, 0.0, 0.0), 1e-4);
+
+        // Valid step on gentle slope (+0.10 m) preserves exact ped clearance (0.92 m).
+        let cur_pos = Vec3::new(10.0, 20.0, 8.49);
+        let cur_gz = 7.57; // clearance = 0.92
+        let next = validate_prone_crawl_step(
+            cur_pos,
+            cur_gz,
+            Vec3::new(0.0, 0.05, 0.0),
+            false,
+            Some(cur_gz + 0.10),
+        )
+        .expect("gentle ramp allowed");
+        assert_vec_near(next, Vec3::new(10.0, 20.05, cur_gz + 0.10 + 0.92), 1e-4);
+
+        // Wall hit -> rejected.
+        assert!(validate_prone_crawl_step(
+            cur_pos,
+            cur_gz,
+            Vec3::new(0.0, 0.05, 0.0),
+            true,
+            Some(cur_gz)
+        )
+        .is_none());
+
+        // Steep step-up (> 0.35 m) -> rejected.
+        assert!(validate_prone_crawl_step(
+            cur_pos,
+            cur_gz,
+            Vec3::new(0.0, 0.05, 0.0),
+            false,
+            Some(cur_gz + 0.50)
+        )
+        .is_none());
+
+        // Ledge drop (> 0.75 m) or void (None) -> rejected.
+        assert!(validate_prone_crawl_step(
+            cur_pos,
+            cur_gz,
+            Vec3::new(0.0, 0.05, 0.0),
+            false,
+            Some(cur_gz - 1.20)
+        )
+        .is_none());
+        assert!(validate_prone_crawl_step(
+            cur_pos,
+            cur_gz,
+            Vec3::new(0.0, 0.05, 0.0),
+            false,
+            None
+        )
+        .is_none());
+
+        // Crawl sway is zero when stationary and bounded within ±PRONE_CRAWL_SWAY_RAD when crawling.
+        assert_eq!(compute_crawl_sway_rad(1.2, false), 0.0);
+        let sway = compute_crawl_sway_rad(0.25, true);
+        assert!(sway.abs() <= PRONE_CRAWL_SWAY_RAD + 1e-5);
     }
 
     #[test]
@@ -3766,6 +3995,36 @@ mod tests {
                             (d1 - d0).abs()
                         );
                     }
+                }
+            }
+        }
+
+        // Prone crawl sway (+0.042 / -0.042 rad) must also stay strictly rigid (< 1e-5 m).
+        let prone_sample = roll_anim::RigidPoseSample {
+            angle_rad: SHOOTDODGE_PRONE_ANGLE_RAD,
+            drop_z: SHOOTDODGE_PRONE_DROP_Z,
+        };
+        for sway in [-PRONE_CRAWL_SWAY_RAD, PRONE_CRAWL_SWAY_RAD] {
+            write_all(&mut raw);
+            assert!(unsafe {
+                roll_anim::apply_rigid_pose_to_buffer_with_sway(
+                    raw.as_mut_ptr() as usize,
+                    N,
+                    [-1.0, 0.0, 0.0],
+                    prone_sample,
+                    sway,
+                )
+            });
+            let mut out = [TransformV::IDENTITY; N];
+            for i in 0..N {
+                out[i] = read_obj(&raw, i);
+                assert_eq!(out[i].scale, rest[i].scale);
+            }
+            for i in 0..N {
+                for j in (i + 1)..N {
+                    let d0 = dist(rest[i].trans, rest[j].trans);
+                    let d1 = dist(out[i].trans, out[j].trans);
+                    assert!((d1 - d0).abs() < 1e-5, "crawl sway stretched bone pair ({i},{j})");
                 }
             }
         }
