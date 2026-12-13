@@ -67,7 +67,7 @@ mod probe;
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.11";
+const MOD_VERSION: &str = "0.1.12";
 
 /// Default hotkey seeded into `mods/viper_dive_and_shoot.toml` under `[keys]`.
 /// Default dive hotkey: a plain key (see `hotkeys`). Was Alt+V before 0.1.2.
@@ -104,9 +104,18 @@ const CTRL_VEH_ATTACK: Control = Control::named("INPUT_VEH_ATTACK");
 /// Aim stays "seen" this long (ms) after the last aim signal, so Aim + Jump/Cross still counts when
 /// the game drops aim on the jump press before the mod's next tick (ticks run ~10-30 times a second).
 const AIM_GRACE_MS: u64 = 300;
-/// Analog trigger travel (0-255) that counts as aiming/firing on a raw controller read.
+/// Analog trigger travel (0-255) that counts as aiming/firing on an XInput/GameInput read.
 const RAW_TRIGGER_AIM: u8 = 40;
 const RAW_TRIGGER_FIRE: u8 = 30;
+/// Normalized analog trigger travel (`0.0..=1.0`) from the game's `PAD_DEVICES` buffer.
+const RAW_ANALOG_TRIGGER_AIM: f32 = 0.18;
+const RAW_ANALOG_TRIGGER_FIRE: f32 = 0.15;
+/// Disabled-bypass `CControl` action value threshold (`0.0..=1.0`) for Fire detection.
+const DISABLED_ATTACK_THRESHOLD: f32 = 0.15;
+/// Combat Roll spin-arrest velocity damping & post-roll stabilization window.
+const ROLL_ARREST_VEL_SCALE: f32 = 0.20;
+const ROLL_STABILIZE_GAME_MS: u64 = 120;
+const ROLL_STABILIZE_MAX_HSPEED: f32 = 1.4;
 
 // Timing constants (game-time milliseconds during active dive; cooldown is real-time ms).
 const LAUNCH_DURATION_MS: u64 = 120;
@@ -397,34 +406,34 @@ impl DivePower {
                 ragdoll_min_ms: 340,
                 ragdoll_max_ms: 480,
             },
-            // Combat Roll: fast, tucked, high-spin 360-degree tactical shoulder roll with snap
-            // recovery back onto your feet.
+            // Combat Roll: fast, tucked, high-spin 360-degree tactical shoulder roll with active
+            // spin-arrest and immediate balanced stand-up recovery.
             (DiveStyle::CombatRoll, Self::Normal) => DivePhysics {
-                h_speed: 5.8,
-                up_speed: 1.35,
-                pitch_rate: 14.0,
-                pitch_game_ms: 190,
-                sustain_game_ms: 200,
-                ragdoll_min_ms: 230,
-                ragdoll_max_ms: 330,
+                h_speed: 5.6,
+                up_speed: 1.25,
+                pitch_rate: 13.5,
+                pitch_game_ms: 185,
+                sustain_game_ms: 205,
+                ragdoll_min_ms: 205,
+                ragdoll_max_ms: 260,
             },
             (DiveStyle::CombatRoll, Self::Long) => DivePhysics {
-                h_speed: 7.0,
-                up_speed: 1.50,
-                pitch_rate: 14.5,
-                pitch_game_ms: 220,
+                h_speed: 6.8,
+                up_speed: 1.40,
+                pitch_rate: 14.0,
+                pitch_game_ms: 215,
                 sustain_game_ms: 235,
-                ragdoll_min_ms: 265,
-                ragdoll_max_ms: 375,
+                ragdoll_min_ms: 235,
+                ragdoll_max_ms: 295,
             },
             (DiveStyle::CombatRoll, Self::Short) => DivePhysics {
-                h_speed: 4.8,
-                up_speed: 1.20,
-                pitch_rate: 13.0,
+                h_speed: 4.6,
+                up_speed: 1.15,
+                pitch_rate: 12.5,
                 pitch_game_ms: 150,
-                sustain_game_ms: 160,
-                ragdoll_min_ms: 195,
-                ragdoll_max_ms: 290,
+                sustain_game_ms: 170,
+                ragdoll_min_ms: 170,
+                ragdoll_max_ms: 225,
             },
         }
     }
@@ -441,6 +450,101 @@ fn compute_dive_angular_velocity(dir: Vec3, pitch_rate: f32) -> [f32; 3] {
         return [0.0, 0.0, 0.0];
     }
     [-dir.y * pitch_rate, dir.x * pitch_rate, 0.0]
+}
+
+/// Computes damped linear velocity for arresting a Combat Roll's horizontal skid before stand-up.
+fn compute_roll_arrest_velocity(vel: Vec3, scale: f32) -> Vec3 {
+    let s = if scale.is_finite() {
+        scale.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let vx = if vel.x.is_finite() { vel.x * s } else { 0.0 };
+    let vy = if vel.y.is_finite() { vel.y * s } else { 0.0 };
+    let vz = if vel.z.is_finite() { vel.z.min(0.0) } else { 0.0 };
+    Vec3::new(vx, vy, vz)
+}
+
+/// Caps residual horizontal skid speed during Combat Roll's brief stand-up stabilization window.
+/// Returns `Some(clamped)` if speed exceeds `max_hspeed`, or `None` if already settled.
+fn compute_roll_stabilize_velocity(vel: Vec3, max_hspeed: f32) -> Option<Vec3> {
+    if !vel.x.is_finite() || !vel.y.is_finite() || !max_hspeed.is_finite() || max_hspeed <= 0.0 {
+        return None;
+    }
+    let h = Vec3::new(vel.x, vel.y, 0.0).length();
+    if h <= max_hspeed {
+        return None;
+    }
+    let k = max_hspeed / h;
+    let vz = if vel.z.is_finite() { vel.z.min(0.0) } else { 0.0 };
+    Some(Vec3::new(vel.x * k, vel.y * k, vz))
+}
+
+/// Direct raw pad reading from GTA VI's `PAD_DEVICES` static array (populated for DualSense, Xbox,
+/// and runtime-emulated pads before `CControl` or ragdoll can disable any actions).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct RawGamePad {
+    lt: f32,
+    rt: f32,
+    buttons: u32,
+    connected: bool,
+}
+
+impl RawGamePad {
+    /// Game pad button index 6 is A / Cross (`PAD_DEVICE_BUTTON_BITS`).
+    fn a_down(&self) -> bool {
+        self.connected && (self.buttons & (1 << 6)) != 0
+    }
+}
+
+/// Aggregated Fire input reading across all detectors (for both shooting and end-of-dive logs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FireReading {
+    active: bool,
+    source: &'static str,
+    raw_rt: f32,
+    dis_atk: f32,
+}
+
+fn classify_fire_input(
+    raw_rt: f32,
+    dis_atk: f32,
+    std_atk: bool,
+    front_rt: bool,
+    cursor_or_veh: bool,
+    xinput_rt: u8,
+) -> FireReading {
+    let rt = if raw_rt.is_finite() {
+        raw_rt.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dis = if dis_atk.is_finite() {
+        dis_atk.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let source = if rt >= RAW_ANALOG_TRIGGER_FIRE {
+        "pad_rt"
+    } else if dis >= DISABLED_ATTACK_THRESHOLD {
+        "dis_atk"
+    } else if std_atk {
+        "atk"
+    } else if front_rt {
+        "front_rt"
+    } else if xinput_rt >= RAW_TRIGGER_FIRE {
+        "xinput_rt"
+    } else if cursor_or_veh {
+        "cursor"
+    } else {
+        "none"
+    };
+    FireReading {
+        active: source != "none",
+        source,
+        raw_rt: rt,
+        dis_atk: dis,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -900,12 +1004,24 @@ fn ensure_launcher_keybindings_seeded() {
 // Verified GTA VI 1.0.2.1 native wrappers (shooting + Euphoria FallOver dive)
 // ---------------------------------------------------------------------------
 
+#[cfg(not(test))]
+#[derive(Clone, Copy)]
+struct DisabledControlSites {
+    get: usize,
+    lookup: usize,
+    resolve: usize,
+    state: usize,
+    val: usize,
+}
+
 struct Natives {
     resolved: bool,
     shoot_ignore_new: Option<usize>,
     shoot_ignore: Option<usize>,
     shoot_basic: Option<usize>,
     fall_over: Option<usize>,
+    #[cfg(not(test))]
+    ctrl_sites: Option<DisabledControlSites>,
 }
 
 impl Natives {
@@ -916,6 +1032,8 @@ impl Natives {
             shoot_ignore: None,
             shoot_basic: None,
             fall_over: None,
+            #[cfg(not(test))]
+            ctrl_sites: None,
         }
     }
 
@@ -935,13 +1053,38 @@ impl Natives {
         self.shoot_ignore = find(HASH_SHOOT_IGNORE_ENTITY);
         self.shoot_basic = find(HASH_SHOOT_BASIC);
         self.fall_over = find(HASH_TASK_FALL_OVER);
+        #[cfg(not(test))]
+        {
+            self.ctrl_sites = verify_disabled_control_sites();
+        }
+        #[cfg(not(test))]
+        let ctrl_ok = self.ctrl_sites.is_some();
+        #[cfg(test)]
+        let ctrl_ok = false;
         viper::log!(
-            "dive-and-shoot v{MOD_VERSION}: resolved shoot_new={} shoot_ignore={} shoot_basic={} fall_over={}",
+            "dive-and-shoot v{MOD_VERSION}: resolved shoot_new={} shoot_ignore={} shoot_basic={} fall_over={} dis_ctrl={}",
             self.shoot_ignore_new.is_some(),
             self.shoot_ignore.is_some(),
             self.shoot_basic.is_some(),
-            self.fall_over.is_some()
+            self.fall_over.is_some(),
+            ctrl_ok
         );
+    }
+
+    fn read_disabled_control_value(&mut self, ctrl: Control) -> f32 {
+        #[cfg(not(test))]
+        {
+            self.ensure();
+            let Some(sites) = self.ctrl_sites else {
+                return 0.0;
+            };
+            read_disabled_control_value_impl(sites, ctrl.hash())
+        }
+        #[cfg(test)]
+        {
+            let _ = ctrl;
+            0.0
+        }
     }
 
     fn trigger_fall_over(&mut self, owner: Handle) -> bool {
@@ -1105,6 +1248,13 @@ struct ModState {
     active_weapon: Option<Weapon>,
     last_custom_shot_ms: u64,
     dive_shots_fired: u32,
+    dive_cweapon_shots: u32,
+    dive_fallback_shots: u32,
+    dive_fire_attempts: u32,
+    dive_max_rt: f32,
+    dive_max_dis_atk: f32,
+    dive_fire_src: &'static str,
+    dive_last_wep_hash: u32,
     cached_weapon_cadence: (u32, u64, i32),
     /// The dive key as the player reads it (their binding, else the default).
     dive_key: String,
@@ -1130,6 +1280,13 @@ impl ModState {
             active_weapon: None,
             last_custom_shot_ms: 0,
             dive_shots_fired: 0,
+            dive_cweapon_shots: 0,
+            dive_fallback_shots: 0,
+            dive_fire_attempts: 0,
+            dive_max_rt: 0.0,
+            dive_max_dis_atk: 0.0,
+            dive_fire_src: "none",
+            dive_last_wep_hash: 0,
             cached_weapon_cadence: (0, 175, 45),
             dive_key: String::from(DEFAULT_KEY_DIVE_SHOOT),
             dive_start_pos: None,
@@ -1203,16 +1360,23 @@ fn control_fired(g: &Game<'_>, c: Control) -> bool {
     control_active(g, c) || controls::just_released(g, c)
 }
 
-/// Detects Fire input across DualSense/Xbox (`INPUT_FRONTEND_RT` + raw pad RT), mouse
-/// (`INPUT_CURSOR_ACCEPT` / `INPUT_VEH_ATTACK`), and standard combat actions (`INPUT_ATTACK` /
-/// `INPUT_ATTACK2`). `INPUT_FRONTEND_RT` stays active even when ragdoll suppresses `INPUT_ATTACK`.
-fn is_fire_control_active(g: &Game<'_>) -> bool {
-    control_fired(g, controls::ATTACK)
-        || control_fired(g, CTRL_ATTACK2)
-        || control_fired(g, CTRL_FRONTEND_RT)
-        || control_fired(g, CTRL_CURSOR_ACCEPT)
-        || control_fired(g, CTRL_VEH_ATTACK)
-        || viper::pad::read_game_pad(viper_rt::sys::now_ms()).right_trigger >= RAW_TRIGGER_FIRE
+/// Detects Fire input across all runtime-independent layers:
+/// 1. Direct `PAD_DEVICES` raw analog right trigger (`dev + 0x4C`, works on DualSense/Xbox across
+///    every runtime even when `FallOver` disables `INPUT_ATTACK` and even when `INPUT_FRONTEND_RT`
+///    / XInput / GameInput are inactive).
+/// 2. GTA VI `CControl` disabled-bypass reader (`CTRL_VAL` flag `0x08`) on `INPUT_ATTACK` and
+///    `INPUT_ATTACK2` (covers mouse LMB, custom keybinds, and pads while disabled by ragdoll).
+/// 3. Standard combat & frontend actions plus XInput/GameInput fallback.
+fn detect_fire_input(g: &Game<'_>, natives: &mut Natives) -> FireReading {
+    let raw_rt = read_game_pad_raw().map_or(0.0, |p| p.rt);
+    let dis_atk = natives
+        .read_disabled_control_value(controls::ATTACK)
+        .max(natives.read_disabled_control_value(CTRL_ATTACK2));
+    let std_atk = control_fired(g, controls::ATTACK) || control_fired(g, CTRL_ATTACK2);
+    let front_rt = control_fired(g, CTRL_FRONTEND_RT);
+    let cursor_or_veh = control_fired(g, CTRL_CURSOR_ACCEPT) || control_fired(g, CTRL_VEH_ATTACK);
+    let xinput_rt = viper::pad::read_game_pad(viper_rt::sys::now_ms()).right_trigger;
+    classify_fire_input(raw_rt, dis_atk, std_atk, front_rt, cursor_or_veh, xinput_rt)
 }
 
 /// Whether the player counts as aiming: aiming now, or within [`AIM_GRACE_MS`] of the last aim
@@ -1395,6 +1559,13 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
                 st.active_weapon = weapon_in_hand;
                 st.last_custom_shot_ms = 0;
                 st.dive_shots_fired = 0;
+                st.dive_cweapon_shots = 0;
+                st.dive_fallback_shots = 0;
+                st.dive_fire_attempts = 0;
+                st.dive_max_rt = 0.0;
+                st.dive_max_dis_atk = 0.0;
+                st.dive_fire_src = "none";
+                st.dive_last_wep_hash = weapon_in_hand.map_or(0, Weapon::hash);
                 act
             }
             Err(_) => {
@@ -1412,6 +1583,7 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
     st.flight = Some(Flight {
         airborne: false,
         sustain_done: false,
+        arrest_done: false,
         max_dz: 0.0,
     });
     apply_tick_actions(g, &me, &mut st, actions, now_ms);
@@ -1426,10 +1598,24 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
 }
 
 fn try_dive_shoot(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
+    // Always sample Fire sensors first so end-of-dive diagnostics capture raw RT / disabled attack
+    // even if no firearm is held or cadence is cooling down.
+    let fire = detect_fire_input(g, &mut st.natives);
+    if fire.raw_rt > st.dive_max_rt {
+        st.dive_max_rt = fire.raw_rt;
+    }
+    if fire.dis_atk > st.dive_max_dis_atk {
+        st.dive_max_dis_atk = fire.dis_atk;
+    }
+    if fire.active && st.dive_fire_src == "none" {
+        st.dive_fire_src = fire.source;
+    }
+
     // Keep equipped firearm visible and active in hand throughout the dive & ground slide.
     let current_wep = me.weapon_in_hand().ok().flatten();
     if let Some(w) = current_wep {
         st.active_weapon = Some(w);
+        st.dive_last_wep_hash = w.hash();
     } else if let Some(saved) = st.active_weapon {
         if me.has_weapon(saved).unwrap_or(false) {
             let _ = me.select_weapon(saved);
@@ -1445,7 +1631,7 @@ fn try_dive_shoot(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
         return;
     }
 
-    if !is_fire_control_active(g) {
+    if !fire.active {
         return;
     }
 
@@ -1459,6 +1645,8 @@ fn try_dive_shoot(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
     if !inf_ammo && me.has_weapon(weapon).unwrap_or(false) && me.ammo(weapon) == Ok(0) {
         return;
     }
+
+    st.dive_fire_attempts = st.dive_fire_attempts.saturating_add(1);
 
     let cam = g.gameplay_camera();
     let cam_fwd = camera::direction(cam.rotation);
@@ -1477,6 +1665,7 @@ fn try_dive_shoot(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
     // magazine consumption, and local-player hit/damage attribution.
     if fire_cweapon_direct(me, target) {
         st.last_custom_shot_ms = now_ms;
+        st.dive_cweapon_shots = st.dive_cweapon_shots.saturating_add(1);
         st.dive_shots_fired = st.dive_shots_fired.saturating_add(1);
         return;
     }
@@ -1505,6 +1694,7 @@ fn try_dive_shoot(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
             }
         }
         st.last_custom_shot_ms = now_ms;
+        st.dive_fallback_shots = st.dive_fallback_shots.saturating_add(1);
         st.dive_shots_fired = st.dive_shots_fired.saturating_add(1);
     }
 }
@@ -1537,7 +1727,7 @@ fn apply_tick_actions(
     // Carry the Euphoria dive along the horizontal direction (velocity + pitch torque only;
     // never sets position or overwrites skeleton bones).
     if act.phase.is_active() {
-        fly_step(me, st);
+        fly_step(g, me, st);
     }
 
     // Shoot while diving & rolling.
@@ -1765,6 +1955,19 @@ const WEAPON_MGR_EQUIP_SLOTS: usize = 0x1410;
 const C25_CURRENT_RIGHT: usize = 0x88;
 
 #[cfg(not(test))]
+fn rd_u8_checked(addr: usize) -> Option<u8> {
+    if addr < 0x10000 {
+        return None;
+    }
+    let r = sys::query(addr)?;
+    if !r.readable() || addr.checked_add(1)? > r.base.checked_add(r.size)? {
+        return None;
+    }
+    // SAFETY: committed, readable, and within queried region bounds.
+    Some(unsafe { (addr as *const u8).read() })
+}
+
+#[cfg(not(test))]
 fn rd_u32_checked(addr: usize) -> Option<u32> {
     if addr < 0x10000 {
         return None;
@@ -1883,6 +2086,177 @@ fn fire_cweapon_direct(_me: &Ped<'_>, _target: Vec3) -> bool {
     false
 }
 
+/// Verified GTA VI 1.0.2.1 static `PAD_DEVICES` layout (`PadDevice::Update` `0x1407A4150` ->
+/// `SetAnalogTrigger` `0x14439EEF0` writes `left_trigger` at `+0x48` and `right_trigger` at `+0x4C`).
+#[cfg(not(test))]
+const PAD_DEVICES_RVA: u32 = 0x09AB_1CE0;
+#[cfg(not(test))]
+const PAD_DEVICE_COUNT: usize = 4;
+#[cfg(not(test))]
+const PAD_DEVICE_STRIDE: usize = 0x4B0;
+#[cfg(not(test))]
+const PAD_DEVICE_VTABLE_RVA: u32 = 0x065F_1CC0;
+#[cfg(not(test))]
+const PAD_DEVICE_CONNECTED: usize = 0x28;
+#[cfg(not(test))]
+const PAD_DEVICE_LT: usize = 0x48;
+#[cfg(not(test))]
+const PAD_DEVICE_RT: usize = 0x4C;
+#[cfg(not(test))]
+const PAD_DEVICE_BUTTONS: usize = 0x4A8;
+
+/// Reads raw hardware triggers (`lt`, `rt` in `0.0..=1.0`) and buttons directly from GTA VI's
+/// `PAD_DEVICES` array (populated by the runtime before `CControl` or ragdoll disables anything).
+#[cfg(not(test))]
+fn read_game_pad_raw() -> Option<RawGamePad> {
+    let vtable = game_addr(PAD_DEVICE_VTABLE_RVA);
+    let base = game_addr(PAD_DEVICES_RVA);
+    let mut out = RawGamePad::default();
+    for i in 0..PAD_DEVICE_COUNT {
+        let dev = base.checked_add(i * PAD_DEVICE_STRIDE)?;
+        let Some(r) = sys::query(dev) else {
+            continue;
+        };
+        let Some(end) = dev.checked_add(PAD_DEVICE_STRIDE) else {
+            continue;
+        };
+        let Some(r_end) = r.base.checked_add(r.size) else {
+            continue;
+        };
+        if !r.readable() || end > r_end {
+            continue;
+        }
+        // SAFETY: `dev..dev+0x4B0` is verified committed & readable; vtable check validates the
+        // `PadDevice` instance before reading connected/trigger/button fields.
+        unsafe {
+            if core::ptr::read_volatile(dev as *const usize) != vtable {
+                continue;
+            }
+            if core::ptr::read_volatile((dev + PAD_DEVICE_CONNECTED) as *const u8) != 1 {
+                continue;
+            }
+            let lt_raw = core::ptr::read_volatile((dev + PAD_DEVICE_LT) as *const f32);
+            let rt_raw = core::ptr::read_volatile((dev + PAD_DEVICE_RT) as *const f32);
+            let btns = core::ptr::read_volatile((dev + PAD_DEVICE_BUTTONS) as *const u32);
+            let lt = if lt_raw.is_finite() {
+                lt_raw.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let rt = if rt_raw.is_finite() {
+                rt_raw.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            out.connected = true;
+            if lt > out.lt {
+                out.lt = lt;
+            }
+            if rt > out.rt {
+                out.rt = rt;
+            }
+            out.buttons |= btns;
+        }
+    }
+    out.connected.then_some(out)
+}
+
+#[cfg(test)]
+fn read_game_pad_raw() -> Option<RawGamePad> {
+    None
+}
+
+/// Verified GTA VI 1.0.2.1 `CControl` disabled-bypass query (`CTRL_VAL` flag `0x08` ignores
+/// control disable flags set by Euphoria `FallOver`, covering mouse LMB, keybinds, and pads).
+#[cfg(not(test))]
+const CTRL_GET_RVA: u32 = 0x00B1_B030;
+#[cfg(not(test))]
+const CTRL_GET_SIG: [u8; 12] = [
+    0x83, 0xF9, 0x01, 0x74, 0x0B, 0x85, 0xC9, 0x75, 0x0E, 0xB1, 0x01, 0xE9,
+];
+#[cfg(not(test))]
+const CTRL_LOOKUP_RVA: u32 = 0x00B1_B050;
+#[cfg(not(test))]
+const CTRL_LOOKUP_SIG: [u8; 12] = [
+    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xD6,
+];
+#[cfg(not(test))]
+const CTRL_RESOLVE_RVA: u32 = 0x0501_BDA0;
+#[cfg(not(test))]
+const CTRL_RESOLVE_SIG: [u8; 12] = [
+    0x56, 0x48, 0x83, 0xEC, 0x20, 0x44, 0x89, 0xC8, 0x44, 0x0F, 0xB6, 0x4C,
+];
+#[cfg(not(test))]
+const CTRL_STATE_RVA: u32 = 0x0501_BC50;
+#[cfg(not(test))]
+const CTRL_STATE_SIG: [u8; 12] = [
+    0x48, 0x85, 0xC9, 0x74, 0x0D, 0xF6, 0x81, 0x58, 0x01, 0x00, 0x00, 0x02,
+];
+#[cfg(not(test))]
+const CTRL_VAL_RVA: u32 = 0x04DB_8640;
+#[cfg(not(test))]
+const CTRL_VAL_SIG: [u8; 12] = [
+    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCF, 0x44, 0x89, 0xC6,
+];
+
+#[cfg(not(test))]
+fn verify_disabled_control_sites() -> Option<DisabledControlSites> {
+    Some(DisabledControlSites {
+        get: verify_site(CTRL_GET_RVA, &CTRL_GET_SIG)?,
+        lookup: verify_site(CTRL_LOOKUP_RVA, &CTRL_LOOKUP_SIG)?,
+        resolve: verify_site(CTRL_RESOLVE_RVA, &CTRL_RESOLVE_SIG)?,
+        state: verify_site(CTRL_STATE_RVA, &CTRL_STATE_SIG)?,
+        val: verify_site(CTRL_VAL_RVA, &CTRL_VAL_SIG)?,
+    })
+}
+
+#[cfg(not(test))]
+fn read_disabled_control_value_impl(sites: DisabledControlSites, ctrl_hash: u32) -> f32 {
+    // SAFETY: all 5 function prologues verified once via `verify_site`; every dereferenced pointer
+    // on `CControl` and `action_state` is bounds-checked via `rd_*_checked` before passing into
+    // `CTRL_RESOLVE` / `CTRL_VAL` on the game thread.
+    unsafe {
+        let get_ctrl: extern "C" fn(i32) -> usize = core::mem::transmute(sites.get);
+        let c = get_ctrl(0);
+        if c < 0x10000 {
+            return 0.0;
+        }
+        let Some(arr_ptr) = rd_usize_checked(c.wrapping_add(0x308)) else {
+            return 0.0;
+        };
+        let Some(arr_flag) = rd_u8_checked(c.wrapping_add(0x2A45)) else {
+            return 0.0;
+        };
+        if arr_ptr < 0x10000 {
+            return 0.0;
+        }
+        let lookup: extern "C" fn(usize, *mut [u8; 4], u32) = core::mem::transmute(sites.lookup);
+        let mut slot = [0u8; 4];
+        lookup(c.wrapping_add(0x2C0), &mut slot, ctrl_hash);
+        let idx = u16::from_le_bytes([slot[0], slot[1]]) as u32;
+        let flag = slot[2];
+
+        let resolve: extern "C" fn(usize, u8, *mut usize, u32, u8) =
+            core::mem::transmute(sites.resolve);
+        let mut action = 0usize;
+        resolve(arr_ptr, arr_flag, &mut action, idx, flag);
+
+        let get_state: extern "C" fn(usize) -> usize = core::mem::transmute(sites.state);
+        let state = get_state(action);
+        if state < 0x10000 {
+            return 0.0;
+        }
+        let get_val: extern "C" fn(usize, u32, u32) -> f32 = core::mem::transmute(sites.val);
+        // Flag bit 3 (`0x08`): read raw action value even while the action is disabled.
+        let v = get_val(state, 0, 0x08);
+        if v.is_finite() {
+            v.abs().clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Live horizontal flight tracking for an active Euphoria dive.
 #[derive(Clone, Copy, Debug)]
 struct Flight {
@@ -1890,11 +2264,13 @@ struct Flight {
     airborne: bool,
     /// Horizontal sustain window finished (elapsed or stopped by wall/obstacle).
     sustain_done: bool,
+    /// Spin-arrest & recovery transition applied at end of sustain.
+    arrest_done: bool,
     /// Peak vertical offset above dive start (m), for end-of-dive telemetry.
     max_dz: f32,
 }
 
-fn fly_step(me: &Ped<'_>, st: &mut ModState) {
+fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState) {
     let Some(mut f) = st.flight else { return };
     if let (Some(start), Ok(pos)) = (st.dive_start_pos, me.position()) {
         let dz = pos.z - start.z;
@@ -1902,29 +2278,52 @@ fn fly_step(me: &Ped<'_>, st: &mut ModState) {
             f.max_dz = dz;
         }
     }
+
+    let phys = st.sm.power.physics(st.sm.style);
+    let game_elapsed = st.sm.game_elapsed_ms();
+    let v = me.velocity().unwrap_or(Vec3::ZERO);
+
     if f.sustain_done {
+        // Combat Roll post-arrest stabilization window: keep residual spin zeroed and cap
+        // horizontal skid so Euphoria `TASK_GET_UP` snaps cleanly onto your feet without stumbling.
+        if st.sm.style == DiveStyle::CombatRoll
+            && game_elapsed < phys.sustain_game_ms.saturating_add(ROLL_STABILIZE_GAME_MS)
+        {
+            let _ = set_angular_velocity(me, [0.0, 0.0, 0.0]);
+            if let Some(clamped) = compute_roll_stabilize_velocity(v, ROLL_STABILIZE_MAX_HSPEED) {
+                let _ = me.set_velocity(clamped);
+            }
+        }
         st.flight = Some(f);
         return;
     }
 
-    let phys = st.sm.power.physics(st.sm.style);
     let dir = Vec3::new(st.sm.dir.x, st.sm.dir.y, 0.0);
-    let game_elapsed = st.sm.game_elapsed_ms();
-    let v = me.velocity().unwrap_or(Vec3::ZERO);
     let along = v.x * dir.x + v.y * dir.y;
     if along >= 0.45 * phys.h_speed {
         f.airborne = true;
     }
 
-    if game_elapsed >= phys.sustain_game_ms {
+    let hit_obstacle = f.airborne && game_elapsed >= phys.pitch_game_ms && along < 0.25 * phys.h_speed;
+    if game_elapsed >= phys.sustain_game_ms || hit_obstacle {
         f.sustain_done = true;
-        st.flight = Some(f);
-        return;
-    }
-
-    // Wall / obstacle stop once flight has established momentum.
-    if f.airborne && game_elapsed >= phys.pitch_game_ms && along < 0.25 * phys.h_speed {
-        f.sustain_done = true;
+        if !f.arrest_done {
+            f.arrest_done = true;
+            // Always arrest angular spin when the launch/roll window ends so the ped doesn't
+            // cartwheel or lose balance.
+            let _ = set_angular_velocity(me, [0.0, 0.0, 0.0]);
+            if st.sm.style == DiveStyle::CombatRoll {
+                // Combat Roll: brake horizontal skid, exit Euphoria ragdoll immediately into
+                // balanced standing combat stance, and re-align heading with the camera aim yaw.
+                let _ = me.set_velocity(compute_roll_arrest_velocity(v, ROLL_ARREST_VEL_SCALE));
+                let _ = set_ragdoll_timer(me, 0, 1);
+                let _ = set_posture_mode(me, 0, 0);
+                let cam = g.gameplay_camera();
+                if cam.rotation.yaw.is_finite() {
+                    let _ = me.set_heading(cam.rotation.yaw);
+                }
+            }
+        }
         st.flight = Some(f);
         return;
     }
@@ -1991,12 +2390,19 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                 let d = to - from;
                 let max_dz = flight.map_or(0.0, |f| f.max_dz);
                 viper::log!(
-                    "dive-and-shoot v{MOD_VERSION}: {} ended, moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={})",
+                    "dive-and-shoot v{MOD_VERSION}: {} ended, moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={} [cw={} fb={} att={}], max_rt={:.2}, dis_atk={:.2}, fire_src={}, wep={:#x})",
                     st.sm.style.label(),
                     Vec3::new(d.x, d.y, 0.0).distance(Vec3::ZERO),
                     max_dz,
                     d.z,
-                    st.dive_shots_fired
+                    st.dive_shots_fired,
+                    st.dive_cweapon_shots,
+                    st.dive_fallback_shots,
+                    st.dive_fire_attempts,
+                    st.dive_max_rt,
+                    st.dive_max_dis_atk,
+                    st.dive_fire_src,
+                    st.dive_last_wep_hash
                 );
             }
         }
@@ -2024,7 +2430,8 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
     // for it only the game's actions count. Cross / L2 drive the same actions as A / LT (JUMP and
     // FRONTEND_ACCEPT, AIM and FRONTEND_LT), and all of them are read here.
     let pad = viper::pad::read_game_pad(viper_rt::sys::now_ms());
-    let src = InputSeen::read(g, &pad);
+    let raw_pad = read_game_pad_raw().unwrap_or_default();
+    let src = InputSeen::read(g, &pad, raw_pad);
     let jump_down = src.jump_down();
     let aim_now = src.aim_now();
     let sprinting = control_active(g, controls::SPRINT);
@@ -2097,23 +2504,28 @@ struct InputSeen {
     dive: bool,
     accept: bool,
     pad_a: bool,
+    raw_a: bool,
     jump_tapped: bool,
     is_aiming: bool,
     aim: bool,
     accurate_aim: bool,
     frontend_lt: bool,
     pad_lt: u8,
+    raw_lt: f32,
+    raw_rt: f32,
     pad_connected: bool,
+    raw_connected: bool,
 }
 
 impl InputSeen {
-    fn read(g: &Game<'_>, pad: &viper::PadState) -> Self {
+    fn read(g: &Game<'_>, pad: &viper::PadState, raw_pad: RawGamePad) -> Self {
         let held = |c: Control| controls::pressed(g, c) || controls::just_pressed(g, c);
         Self {
             jump: held(controls::JUMP),
             dive: held(CTRL_DIVE),
             accept: held(CTRL_FRONTEND_ACCEPT),
             pad_a: pad.is_button_down(viper::PadButton::A),
+            raw_a: raw_pad.a_down(),
             jump_tapped: controls::just_released(g, controls::JUMP)
                 || controls::just_released(g, CTRL_DIVE),
             is_aiming: g.is_aiming(),
@@ -2121,35 +2533,50 @@ impl InputSeen {
             accurate_aim: control_active(g, CTRL_ACCURATE_AIM),
             frontend_lt: control_active(g, CTRL_FRONTEND_LT),
             pad_lt: pad.left_trigger,
+            raw_lt: raw_pad.lt,
+            raw_rt: raw_pad.rt,
             pad_connected: pad.connected,
+            raw_connected: raw_pad.connected,
         }
     }
 
     fn aim_now(&self) -> bool {
-        self.is_aiming || self.aim || self.accurate_aim || self.pad_lt >= RAW_TRIGGER_AIM
+        self.is_aiming
+            || self.aim
+            || self.accurate_aim
+            || self.pad_lt >= RAW_TRIGGER_AIM
+            || self.raw_lt >= RAW_ANALOG_TRIGGER_AIM
             // FRONTEND_LT also reads in menus, so it only counts at the moment Jump is down.
-            || (self.frontend_lt && (self.jump || self.dive))
+            || (self.frontend_lt && (self.jump || self.dive || self.raw_a))
     }
 
     fn jump_down(&self) -> bool {
         // FRONTEND_ACCEPT is also Enter / the menu accept, so it only counts while aiming.
-        self.jump || self.dive || self.pad_a || (self.accept && (self.aim || self.is_aiming))
+        self.jump
+            || self.dive
+            || self.pad_a
+            || self.raw_a
+            || (self.accept && (self.aim || self.is_aiming || self.raw_lt >= RAW_ANALOG_TRIGGER_AIM))
     }
 
     fn describe(&self) -> String {
         format!(
-            "jump={} dive={} accept={} tapped={} pad_a={} | aiming={} aim={} accurate_aim={} frontend_lt={} pad_lt={} xinput_pad={}",
+            "jump={} dive={} accept={} tapped={} pad_a={} raw_a={} | aiming={} aim={} accurate_aim={} frontend_lt={} pad_lt={} raw_lt={:.2} raw_rt={:.2} xinput_pad={} game_pad={}",
             self.jump as u8,
             self.dive as u8,
             self.accept as u8,
             self.jump_tapped as u8,
             self.pad_a as u8,
+            self.raw_a as u8,
             self.is_aiming as u8,
             self.aim as u8,
             self.accurate_aim as u8,
             self.frontend_lt as u8,
             self.pad_lt,
-            self.pad_connected as u8
+            self.raw_lt,
+            self.raw_rt,
+            self.pad_connected as u8,
+            self.raw_connected as u8
         )
     }
 }
@@ -2687,5 +3114,75 @@ mod tests {
         assert!(!aim_recent(false, 0, 1000));
         assert!(aim_recent(false, 1000, 1000 + AIM_GRACE_MS));
         assert!(!aim_recent(false, 1000, 1001 + AIM_GRACE_MS));
+    }
+
+    #[test]
+    fn fire_classifier_prefers_raw_pad_and_disabled_control_bypass() {
+        // Native DualSense during FallOver: standard controls off, XInput off, frontend_rt off,
+        // only raw PAD_DEVICES RT is active -> fires via `pad_rt`!
+        let r = classify_fire_input(0.85, 0.0, false, false, false, 0);
+        assert!(r.active);
+        assert_eq!(r.source, "pad_rt");
+        assert!((r.raw_rt - 0.85).abs() < 1e-5);
+
+        // Mouse LMB during FallOver: raw pad RT 0, standard ATTACK disabled, disabled-bypass sees 1.0 -> `dis_atk`!
+        let r = classify_fire_input(0.0, 1.0, false, false, false, 0);
+        assert!(r.active);
+        assert_eq!(r.source, "dis_atk");
+        assert!((r.dis_atk - 1.0).abs() < 1e-5);
+
+        // Below threshold / idle / NaN -> inactive `none`.
+        let r = classify_fire_input(0.05, 0.10, false, false, false, 10);
+        assert!(!r.active);
+        assert_eq!(r.source, "none");
+
+        let r_nan = classify_fire_input(f32::NAN, f32::INFINITY, false, false, false, 0);
+        assert!(!r_nan.active);
+        assert_eq!(r_nan.raw_rt, 0.0);
+        assert_eq!(r_nan.dis_atk, 0.0);
+
+        // RawGamePad A/Cross button bit 6 check.
+        let p_a = RawGamePad {
+            lt: 0.9,
+            rt: 0.0,
+            buttons: 1 << 6,
+            connected: true,
+        };
+        assert!(p_a.a_down());
+        let p_disc = RawGamePad {
+            connected: false,
+            ..p_a
+        };
+        assert!(!p_disc.a_down());
+    }
+
+    #[test]
+    fn combat_roll_arrest_and_stabilization_brake_skid_cleanly() {
+        // Braking horizontal skid scales XY by 0.20 and kills any upward Z bounce.
+        let v = Vec3::new(5.0, -3.0, 1.2);
+        let braked = compute_roll_arrest_velocity(v, ROLL_ARREST_VEL_SCALE);
+        assert_vec_near(braked, Vec3::new(1.0, -0.6, 0.0), 1e-4);
+
+        // Downward Z is preserved so gravity keeps feet planted.
+        let v_down = Vec3::new(4.0, 0.0, -0.8);
+        let braked_down = compute_roll_arrest_velocity(v_down, ROLL_ARREST_VEL_SCALE);
+        assert_vec_near(braked_down, Vec3::new(0.8, 0.0, -0.8), 1e-4);
+
+        // Non-finite inputs sanitize safely.
+        assert_vec_near(
+            compute_roll_arrest_velocity(Vec3::new(f32::NAN, 1.0, f32::INFINITY), 0.2),
+            Vec3::new(0.0, 0.2, 0.0),
+            1e-4,
+        );
+
+        // Stabilization clamps horizontal speed > 1.4 m/s and returns None when already settled.
+        let fast = Vec3::new(3.0, 4.0, 0.5); // h = 5.0 m/s
+        let clamped = compute_roll_stabilize_velocity(fast, ROLL_STABILIZE_MAX_HSPEED)
+            .expect("should clamp fast skid");
+        assert!((Vec3::new(clamped.x, clamped.y, 0.0).length() - ROLL_STABILIZE_MAX_HSPEED).abs() < 1e-4);
+        assert_eq!(clamped.z, 0.0);
+
+        let slow = Vec3::new(0.5, 0.5, -0.2); // h ~ 0.71 m/s <= 1.4
+        assert!(compute_roll_stabilize_velocity(slow, ROLL_STABILIZE_MAX_HSPEED).is_none());
     }
 }

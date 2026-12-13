@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.12
+
+- **Fixed: shooting while diving now works on every controller & runtime (including native DualSense).**
+  - Added direct read-only sampling of GTA VI's `PAD_DEVICES` analog trigger & button buffer (`L2`/`LT`, `R2`/`RT`, and `Cross`/`A`) plus a `CControl` disabled-bypass reader (`flag 0x08`) for `INPUT_ATTACK` / `INPUT_ATTACK2` — zero hooks and zero `VirtualProtect`.
+  - Previously, during a dive GTA VI cleared `INPUT_ATTACK` / `INPUT_FRONTEND_RT` mid-air while XInput/GameInput did not expose native DualSense triggers, resulting in zero shots fired when holding R2/RT. Now holding Fire before or during a dive fires real rounds seamlessly through `CWeapon_FireFromArgs` across launching, airborne flight, and ground slide.
+  - Wired raw `PAD_DEVICES` `L2`/`LT` + `Cross`/`A` directly into `Aim + Jump` detection so diving while already firing works instantaneously on DualSense and Xbox controllers alike.
+  - Expanded end-of-dive diagnostics (`cw`/`fb`/`att`, `max_rt`, `dis_atk`, `fire_src`, `wep`) to make controller/weapon troubleshooting immediate from logs.
+- **Fixed: Combat Roll recovery no longer stumbles or loses balance.**
+  - Added active spin-arrest (`angular_velocity -> 0`), horizontal skid braking, immediate balanced stand-up transition (`ragdoll_timer(0, 1)` + standing posture + camera heading alignment), and a brief post-roll stabilization window so Combat Roll snaps straight back into combat stance with your weapon in hand.
+
 ## v0.1.11
 
 - **Fixed: real Max Payne shooting while diving (works on DualSense, Xbox, and Mouse/Keyboard).**
