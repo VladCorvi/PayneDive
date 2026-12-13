@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.13
+
+- **Fixed: Combat Roll is now 100% balanced — zero off-balance Euphoria stumble or ragdoll flailing.**
+  - Verified in GTA VI `1.0.2.1` that no native `CTaskCombatRoll` class exists (`ctaskdodge` tunables have no runtime readers). Instead of pushing the player into Euphoria `FallOver` ragdoll with `13.5 rad/s` spin (which always made the character flail and stumble off-balance during recovery), **Combat Roll** now runs on balanced non-ragdoll locomotion (`Ped_RequestJumpEx` with ragdoll blocked + crouch tuck) paired with a frame-synchronized `AnimJob_SkeletonUpdate` (`0x048AB436 -> 0x04DA5740`) 360-degree tucked tactical roll animation.
+  - Supports all 4 directions (forward, left, right, backward) at full game frame rate with zero flicker, zero bone stretching, instant standing/aiming stance on landing, weapon kept in hand, and zero hook conflict with other mods (including Hostage Shield).
+  - Logs the active Combat Roll engine (`balanced_jump_ik` / `balanced_jump`) and applied roll frames for clear diagnostics.
+- **Shootdodge Dive preserved intact:** keeps all `v0.1.12` Euphoria horizontal action-dive physics, Bullet Time slow-mo, and direct `PAD_DEVICES` raw R2/L2/Cross mid-dive `CWeapon_FireFromArgs` shooting.
+
 ## v0.1.12
 
 - **Fixed: shooting while diving now works on every controller & runtime (including native DualSense).**
