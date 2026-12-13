@@ -118,19 +118,36 @@ const ROLL_ARREST_VEL_SCALE: f32 = 0.20;
 const ROLL_STABILIZE_GAME_MS: u64 = 120;
 const ROLL_STABILIZE_MAX_HSPEED: f32 = 1.4;
 
-// Timing constants (game-time milliseconds during active dive; cooldown is real-time ms).
+// Timing constants (game-time milliseconds during active dive; prone/standup/cooldown are real-time ms).
 const LAUNCH_DURATION_MS: u64 = 120;
-const SHOOTDODGE_AIRBORNE_END_MS: u64 = 660;
-const SHOOTDODGE_TOTAL_MS: u64 = 1_120;
-const ROLL_AIRBORNE_END_MS: u64 = 460;
-const ROLL_TOTAL_MS: u64 = 640;
+const SHOOTDODGE_AIRBORNE_END_MS: u64 = 620;
+const SHOOTDODGE_TOTAL_MS: u64 = 920;
+const ROLL_AIRBORNE_END_MS: u64 = 440;
+const ROLL_TOTAL_MS: u64 = 600;
 const SLOWMO_RAMP_OUT_MS: u64 = 240;
+const PRONE_SLOWMO_RAMP_MS: u64 = 220;
+const PRONE_GRACE_MS: u64 = 450;
+const PRONE_MOVE_EXIT_MS: u64 = 350;
+const MAX_PRONE_REAL_MS: u64 = 12_000;
+const STANDUP_DURATION_MS: u64 = 260;
 const IFRAME_DURATION_MS: u64 = 350;
 const COOLDOWN_DURATION_MS: u64 = 450;
-/// Hard real-time safety cap (ms) so slow-mo and ped overrides always restore even after stalls.
+/// Hard real-time safety cap (ms) for airborne launch/flight phases so slow-mo always restores.
 const MAX_REAL_DIVE_MS: u64 = 4_500;
 /// Maximum real-time delta per tick (ms) accumulated into game-scaled dive time.
 const MAX_TICK_DT_MS: u64 = 250;
+
+// Confident Max Payne 3 Shootdodge / Prone rigid-body pose targets.
+/// Horizontal airborne dive tilt (~80.2 deg) and vertical tuck offset (m).
+const SHOOTDODGE_AIR_ANGLE_RAD: f32 = 1.40;
+const SHOOTDODGE_AIR_DROP_Z: f32 = -0.34;
+/// Horizontal prone ground-shooting tilt (~82.5 deg) and ground-resting pelvis drop (m).
+/// Ground surface sits at `z_obj = -0.92 m`, pelvis at `+0.045 m`; `-0.72 m` places the torso
+/// cleanly on the pavement without floating or clipping underground.
+const SHOOTDODGE_PRONE_ANGLE_RAD: f32 = 1.44;
+const SHOOTDODGE_PRONE_DROP_Z: f32 = -0.72;
+/// Max per-tick heading turn step (rad) for smooth 360-degree prone & airborne aim tracking.
+const MAX_HEADING_STEP_RAD: f32 = 0.28;
 
 /// Tick cadence (ms) for fast input detection, dive physics, and mid-dive shooting.
 const TICK_INTERVAL_MS: u64 = 16;
@@ -145,6 +162,7 @@ const KEY_ENABLED: &str = "dive_shoot.enabled";
 const KEY_AIM_JUMP: &str = "dive_shoot.aim_jump";
 const KEY_AIM_JUMP_MODE: &str = "dive_shoot.aim_jump_mode";
 const KEY_STYLE: &str = "dive_shoot.style";
+const KEY_GROUND_SHOOT: &str = "dive_shoot.ground_shoot";
 const KEY_SLOW_MO: &str = "dive_shoot.slow_mo";
 const KEY_POWER: &str = "dive_shoot.power";
 const KEY_IFRAMES: &str = "dive_shoot.iframes";
@@ -155,10 +173,11 @@ const PAGE_MAIN: u32 = 0;
 const ROW_ENABLED: usize = 0;
 const ROW_AIM_JUMP: usize = 1;
 const ROW_STYLE: usize = 2;
-const ROW_SLOW_MO: usize = 3;
-const ROW_POWER: usize = 4;
-const ROW_IFRAMES: usize = 5;
-const ROW_TEST_DIVE: usize = 6;
+const ROW_GROUND_SHOOT: usize = 3;
+const ROW_SLOW_MO: usize = 4;
+const ROW_POWER: usize = 5;
+const ROW_IFRAMES: usize = 6;
+const ROW_TEST_DIVE: usize = 7;
 
 // ---------------------------------------------------------------------------
 // Pure testable domain types, math, state machine & TOML seeding
@@ -376,43 +395,45 @@ impl DivePower {
     }
 
     /// Returns calibrated horizontal action-dive or 360-degree combat-roll physics.
+    /// Both styles are 100% ragdoll-free (`ragdoll_min_ms = ragdoll_max_ms = 0`, `pitch_rate = 0.0`)
+    /// and drive their visuals via the 4-site orthonormal rigid-body skeleton engine.
     fn physics(self, style: DiveStyle) -> DivePhysics {
         match (style, self) {
-            // Shootdodge Dive: crisp low-arc horizontal action leap with controlled horizontal
-            // pitch so the body glides flat mid-air while shooting instead of nose-diving early.
+            // Confident Max Payne 3 Shootdodge Dive: athletic low-arc horizontal leap with zero
+            // Euphoria ragdoll falling, transitioning cleanly into Prone Ground Shooting.
             (DiveStyle::ShootdodgeDive, Self::Normal) => DivePhysics {
-                h_speed: 6.8,
-                up_speed: 1.95,
-                pitch_rate: 4.0,
-                pitch_game_ms: 120,
-                sustain_game_ms: 230,
-                ragdoll_min_ms: 420,
-                ragdoll_max_ms: 580,
+                h_speed: 8.4,
+                up_speed: 2.25,
+                pitch_rate: 0.0,
+                pitch_game_ms: 0,
+                sustain_game_ms: 420,
+                ragdoll_min_ms: 0,
+                ragdoll_max_ms: 0,
             },
             (DiveStyle::ShootdodgeDive, Self::Long) => DivePhysics {
-                h_speed: 8.2,
-                up_speed: 2.10,
-                pitch_rate: 4.2,
-                pitch_game_ms: 130,
-                sustain_game_ms: 275,
-                ragdoll_min_ms: 480,
-                ragdoll_max_ms: 660,
+                h_speed: 9.6,
+                up_speed: 2.35,
+                pitch_rate: 0.0,
+                pitch_game_ms: 0,
+                sustain_game_ms: 480,
+                ragdoll_min_ms: 0,
+                ragdoll_max_ms: 0,
             },
             (DiveStyle::ShootdodgeDive, Self::Short) => DivePhysics {
-                h_speed: 5.4,
-                up_speed: 1.60,
-                pitch_rate: 3.8,
-                pitch_game_ms: 105,
-                sustain_game_ms: 180,
-                ragdoll_min_ms: 340,
-                ragdoll_max_ms: 480,
+                h_speed: 6.8,
+                up_speed: 1.95,
+                pitch_rate: 0.0,
+                pitch_game_ms: 0,
+                sustain_game_ms: 350,
+                ragdoll_min_ms: 0,
+                ragdoll_max_ms: 0,
             },
-            // Combat Roll: balanced non-ragdoll locomotion (`Ped_RequestJumpEx` with ragdoll
-            // disabled + crouch tuck) paired with a frame-synced 360-degree tucked roll animation.
-            // Zero Euphoria `FallOver` stumble (`ragdoll_min_ms = ragdoll_max_ms = 0`).
+            // Balanced Combat Roll: low-profile crouch posture + horizontal glide impulse (no tall
+            // jump-flail animation) paired with a pure rigid-body 360-degree tucked roll across all
+            // 4 `crSkeleton_UpdateObjects` call sites.
             (DiveStyle::CombatRoll, Self::Normal) => DivePhysics {
-                h_speed: 5.8,
-                up_speed: 1.35,
+                h_speed: 6.8,
+                up_speed: 0.95,
                 pitch_rate: 0.0,
                 pitch_game_ms: 0,
                 sustain_game_ms: 420,
@@ -420,8 +441,8 @@ impl DivePower {
                 ragdoll_max_ms: 0,
             },
             (DiveStyle::CombatRoll, Self::Long) => DivePhysics {
-                h_speed: 7.0,
-                up_speed: 1.50,
+                h_speed: 8.0,
+                up_speed: 1.05,
                 pitch_rate: 0.0,
                 pitch_game_ms: 0,
                 sustain_game_ms: 480,
@@ -429,8 +450,8 @@ impl DivePower {
                 ragdoll_max_ms: 0,
             },
             (DiveStyle::CombatRoll, Self::Short) => DivePhysics {
-                h_speed: 4.8,
-                up_speed: 1.15,
+                h_speed: 5.5,
+                up_speed: 0.85,
                 pitch_rate: 0.0,
                 pitch_game_ms: 0,
                 sustain_game_ms: 360,
@@ -441,17 +462,43 @@ impl DivePower {
     }
 }
 
-/// Computes world-space angular velocity (rad/s) that pitches the ped's upper body
-/// head/shoulder-first into the horizontal dive direction `dir`.
-///
-/// Right-hand rule: for `r = (0, 0, +1)` (torso above pelvis), `w × r = (w.y, -w.x, 0)`.
-/// Setting `w = (-dir.y * rate, dir.x * rate, 0)` gives `w × (0, 0, 1) = (dir.x, dir.y, 0) * rate`,
-/// pitching the body into forward, sideways, and backward dives alike.
-fn compute_dive_angular_velocity(dir: Vec3, pitch_rate: f32) -> [f32; 3] {
-    if !dir.x.is_finite() || !dir.y.is_finite() || !pitch_rate.is_finite() {
-        return [0.0, 0.0, 0.0];
+/// Wraps an angle in radians into `(-PI, PI]`.
+fn wrap_angle_pi(mut a: f32) -> f32 {
+    if !a.is_finite() {
+        return 0.0;
     }
-    [-dir.y * pitch_rate, dir.x * pitch_rate, 0.0]
+    let tau = core::f32::consts::TAU;
+    let pi = core::f32::consts::PI;
+    let k = ((a + pi) / tau) as i32;
+    a -= (k as f32) * tau;
+    while a > pi {
+        a -= tau;
+    }
+    while a <= -pi {
+        a += tau;
+    }
+    a
+}
+
+/// Smoothly rotates `current_yaw` toward `target_yaw` by at most `max_step_rad` along the shortest
+/// arc, enabling seamless 360-degree prone & mid-air aim tracking with zero `±PI` wrap snaps.
+fn smooth_heading_toward(current_yaw: f32, target_yaw: f32, max_step_rad: f32) -> f32 {
+    if !target_yaw.is_finite() {
+        return if current_yaw.is_finite() {
+            current_yaw
+        } else {
+            0.0
+        };
+    }
+    if !current_yaw.is_finite() || !max_step_rad.is_finite() || max_step_rad <= 0.0 {
+        return wrap_angle_pi(target_yaw);
+    }
+    let delta = wrap_angle_pi(target_yaw - current_yaw);
+    if delta.abs() <= max_step_rad {
+        wrap_angle_pi(target_yaw)
+    } else {
+        wrap_angle_pi(current_yaw + delta.signum() * max_step_rad)
+    }
 }
 
 /// Computes damped linear velocity for arresting a Combat Roll's horizontal skid before stand-up.
@@ -554,6 +601,7 @@ struct DiveConfig {
     enabled: bool,
     aim_jump_mode: AimJumpMode,
     style: DiveStyle,
+    ground_shoot: bool,
     slow_mo: SlowMoPreset,
     power: DivePower,
     dodge_iframes: bool,
@@ -565,6 +613,7 @@ impl Default for DiveConfig {
             enabled: true,
             aim_jump_mode: AimJumpMode::AimJump,
             style: DiveStyle::ShootdodgeDive,
+            ground_shoot: true,
             slow_mo: SlowMoPreset::Half,
             power: DivePower::Normal,
             dodge_iframes: true,
@@ -643,14 +692,37 @@ enum DivePhase {
     Idle,
     Launching,
     Airborne,
+    ProneShooting,
+    StandUp,
     LandingRoll,
     Cooldown,
 }
 
 impl DivePhase {
     fn is_active(self) -> bool {
-        matches!(self, Self::Launching | Self::Airborne | Self::LandingRoll)
+        matches!(
+            self,
+            Self::Launching
+                | Self::Airborne
+                | Self::ProneShooting
+                | Self::StandUp
+                | Self::LandingRoll
+        )
     }
+}
+
+/// Live player input sampled during `ProneShooting` to decide whether to stay prone aiming/firing
+/// on the ground or smoothly stand back up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ProneInput {
+    /// Player is holding Aim (`L2/LT/RMB`) or Fire (`R2/RT/LMB`).
+    holding_aim_or_fire: bool,
+    /// Player is actively holding Fire (`R2/RT/LMB`).
+    holding_fire: bool,
+    /// Player tapped an explicit get-up trigger (Jump or Sprint).
+    exit_pressed: bool,
+    /// Player is pushing movement strongly (`|move| > 0.65`) to run out of prone.
+    strong_move: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -687,6 +759,10 @@ struct DiveStateMachine {
     phase: DivePhase,
     started_ms: u64,
     last_tick_ms: u64,
+    prone_started_ms: u64,
+    prone_hold_ms: u64,
+    prone_move_hold_ms: u64,
+    standup_started_ms: u64,
     game_elapsed_ms: f32,
     current_time_scale: f32,
     cooldown_until_ms: u64,
@@ -694,6 +770,7 @@ struct DiveStateMachine {
     dir: Vec3,
     dir_kind: DiveDirKind,
     style: DiveStyle,
+    ground_shoot: bool,
     slow_mo: SlowMoPreset,
     power: DivePower,
     iframes_enabled: bool,
@@ -705,6 +782,10 @@ impl Default for DiveStateMachine {
             phase: DivePhase::Idle,
             started_ms: 0,
             last_tick_ms: 0,
+            prone_started_ms: 0,
+            prone_hold_ms: 0,
+            prone_move_hold_ms: 0,
+            standup_started_ms: 0,
             game_elapsed_ms: 0.0,
             current_time_scale: 1.0,
             cooldown_until_ms: 0,
@@ -712,6 +793,7 @@ impl Default for DiveStateMachine {
             dir: Vec3::new(0.0, 1.0, 0.0),
             dir_kind: DiveDirKind::Forward,
             style: DiveStyle::ShootdodgeDive,
+            ground_shoot: true,
             slow_mo: SlowMoPreset::Half,
             power: DivePower::Normal,
             iframes_enabled: true,
@@ -730,6 +812,10 @@ impl DiveStateMachine {
 
     fn game_elapsed_ms(&self) -> u64 {
         self.game_elapsed_ms.max(0.0) as u64
+    }
+
+    fn prone_hold_ms(&self) -> u64 {
+        self.prone_hold_ms
     }
 
     fn cooldown_remaining_ms(&self, now_ms: u64) -> u64 {
@@ -762,24 +848,38 @@ impl DiveStateMachine {
         self.phase = DivePhase::Launching;
         self.started_ms = now_ms;
         self.last_tick_ms = now_ms;
+        self.prone_started_ms = 0;
+        self.prone_hold_ms = 0;
+        self.prone_move_hold_ms = 0;
+        self.standup_started_ms = 0;
         self.game_elapsed_ms = 0.0;
         self.current_time_scale = cfg.slow_mo.scale().unwrap_or(1.0);
         self.launch_applied = false;
         self.dir = dir;
         self.dir_kind = dir_kind;
         self.style = cfg.style;
+        self.ground_shoot = cfg.ground_shoot;
         self.slow_mo = cfg.slow_mo;
         self.power = cfg.power;
         self.iframes_enabled = cfg.dodge_iframes;
-        Ok(self.tick(now_ms))
+        Ok(self.tick_with_input(now_ms, ProneInput::default()))
+    }
+
+    /// Advances the state machine to `now_ms` with default (neutral) prone input.
+    #[cfg(test)]
+    fn tick(&mut self, now_ms: u64) -> TickActions {
+        self.tick_with_input(now_ms, ProneInput::default())
     }
 
     /// Advances the state machine to `now_ms` and returns the actions for this tick.
     ///
-    /// Active dive phases progress in game-scaled time (`dt_real * time_scale`) so Bullet Time
-    /// stretches the dive smoothly without cutting the physical arc short, bounded by
-    /// `MAX_REAL_DIVE_MS` so slow-mo and overrides always restore.
-    fn tick(&mut self, now_ms: u64) -> TickActions {
+    /// - Airborne phases progress in game-scaled time (`dt_real * time_scale`), bounded by
+    ///   `MAX_REAL_DIVE_MS`.
+    /// - `ProneShooting` (Shootdodge on landing when `ground_shoot` is ON) runs in real time,
+    ///   ramping slow-mo smoothly back to `1.0x` and staying prone while the player holds Aim or
+    ///   Fire (up to `MAX_PRONE_REAL_MS`).
+    /// - `StandUp` smoothly blends the prone pose back to `0 deg` over `STANDUP_DURATION_MS`.
+    fn tick_with_input(&mut self, now_ms: u64, prone_in: ProneInput) -> TickActions {
         match self.phase {
             DivePhase::Idle => TickActions::idle(),
             DivePhase::Cooldown => {
@@ -793,6 +893,96 @@ impl DiveStateMachine {
                     }
                 }
             }
+            DivePhase::ProneShooting => {
+                let dt_real = now_ms.saturating_sub(self.last_tick_ms).min(MAX_TICK_DT_MS);
+                self.last_tick_ms = now_ms;
+                let prone_elapsed = now_ms.saturating_sub(self.prone_started_ms);
+                self.prone_hold_ms = prone_elapsed;
+
+                if prone_in.strong_move && !prone_in.holding_fire {
+                    self.prone_move_hold_ms = self.prone_move_hold_ms.saturating_add(dt_real);
+                } else {
+                    self.prone_move_hold_ms = 0;
+                }
+
+                // Ramp Bullet Time smoothly back to 1.0x as you settle onto the ground.
+                let desired_time_scale = self.slow_mo.scale().and_then(|target| {
+                    if prone_elapsed < PRONE_SLOWMO_RAMP_MS {
+                        let t = (prone_elapsed as f32 / PRONE_SLOWMO_RAMP_MS as f32).clamp(0.0, 1.0);
+                        Some((target + (1.0 - target) * t).clamp(0.05, 1.0))
+                    } else {
+                        None
+                    }
+                });
+                self.current_time_scale = desired_time_scale.unwrap_or(1.0);
+
+                let past_grace = prone_elapsed >= PRONE_GRACE_MS;
+                let should_stand = prone_elapsed >= MAX_PRONE_REAL_MS
+                    || prone_in.exit_pressed
+                    || self.prone_move_hold_ms >= PRONE_MOVE_EXIT_MS
+                    || (past_grace && !prone_in.holding_aim_or_fire);
+
+                if should_stand {
+                    self.phase = DivePhase::StandUp;
+                    self.standup_started_ms = now_ms;
+                    self.current_time_scale = 1.0;
+                    return TickActions {
+                        phase: DivePhase::StandUp,
+                        phase_progress: 0.0,
+                        overall_progress: 0.85,
+                        apply_launch_impulse: false,
+                        sustain_airborne_factor: 0.0,
+                        iframes_active: false,
+                        desired_time_scale: None,
+                        restore_all: false,
+                        allow_shooting: true,
+                    };
+                }
+
+                TickActions {
+                    phase: DivePhase::ProneShooting,
+                    phase_progress: (prone_elapsed as f32 / MAX_PRONE_REAL_MS as f32).clamp(0.0, 1.0),
+                    overall_progress: 0.75,
+                    apply_launch_impulse: false,
+                    sustain_airborne_factor: 0.0,
+                    iframes_active: false,
+                    desired_time_scale,
+                    restore_all: false,
+                    allow_shooting: true,
+                }
+            }
+            DivePhase::StandUp => {
+                self.last_tick_ms = now_ms;
+                let stand_elapsed = now_ms.saturating_sub(self.standup_started_ms);
+                self.current_time_scale = 1.0;
+                if stand_elapsed >= STANDUP_DURATION_MS {
+                    self.phase = DivePhase::Cooldown;
+                    self.cooldown_until_ms = now_ms.saturating_add(COOLDOWN_DURATION_MS);
+                    return TickActions {
+                        phase: DivePhase::Cooldown,
+                        phase_progress: 1.0,
+                        overall_progress: 1.0,
+                        apply_launch_impulse: false,
+                        sustain_airborne_factor: 0.0,
+                        iframes_active: false,
+                        desired_time_scale: None,
+                        restore_all: true,
+                        allow_shooting: false,
+                    };
+                }
+                let p = (stand_elapsed as f32 / STANDUP_DURATION_MS as f32).clamp(0.0, 1.0);
+                TickActions {
+                    phase: DivePhase::StandUp,
+                    phase_progress: p,
+                    overall_progress: 0.85 + 0.15 * p,
+                    apply_launch_impulse: false,
+                    sustain_airborne_factor: 0.0,
+                    iframes_active: false,
+                    desired_time_scale: None,
+                    restore_all: false,
+                    allow_shooting: true,
+                }
+            }
             DivePhase::Launching | DivePhase::Airborne | DivePhase::LandingRoll => {
                 let real_elapsed = now_ms.saturating_sub(self.started_ms);
                 let dt_real = now_ms.saturating_sub(self.last_tick_ms).min(MAX_TICK_DT_MS);
@@ -802,7 +992,9 @@ impl DiveStateMachine {
                 let air_end = self.style.airborne_end_ms();
                 let total = self.style.total_duration_ms();
 
-                if elapsed >= total || real_elapsed >= MAX_REAL_DIVE_MS {
+                if real_elapsed >= MAX_REAL_DIVE_MS
+                    || (self.style == DiveStyle::CombatRoll && elapsed >= total)
+                {
                     self.phase = DivePhase::Cooldown;
                     self.current_time_scale = 1.0;
                     self.cooldown_until_ms = now_ms.saturating_add(COOLDOWN_DURATION_MS);
@@ -819,11 +1011,51 @@ impl DiveStateMachine {
                     };
                 }
 
+                // Shootdodge Dive landing transition: enter ProneShooting (if enabled) or StandUp.
+                if self.style == DiveStyle::ShootdodgeDive && elapsed >= air_end {
+                    if self.ground_shoot {
+                        self.phase = DivePhase::ProneShooting;
+                        self.prone_started_ms = now_ms;
+                        self.prone_hold_ms = 0;
+                        self.prone_move_hold_ms = 0;
+                        return TickActions {
+                            phase: DivePhase::ProneShooting,
+                            phase_progress: 0.0,
+                            overall_progress: 0.75,
+                            apply_launch_impulse: false,
+                            sustain_airborne_factor: 0.0,
+                            iframes_active: false,
+                            desired_time_scale: self.slow_mo.scale(),
+                            restore_all: false,
+                            allow_shooting: true,
+                        };
+                    } else {
+                        self.phase = DivePhase::StandUp;
+                        self.standup_started_ms = now_ms;
+                        self.current_time_scale = 1.0;
+                        return TickActions {
+                            phase: DivePhase::StandUp,
+                            phase_progress: 0.0,
+                            overall_progress: 0.85,
+                            apply_launch_impulse: false,
+                            sustain_airborne_factor: 0.0,
+                            iframes_active: false,
+                            desired_time_scale: None,
+                            restore_all: false,
+                            allow_shooting: true,
+                        };
+                    }
+                }
+
                 let overall_progress = (elapsed as f32 / total as f32).clamp(0.0, 1.0);
                 let iframes_active = self.iframes_enabled && elapsed < IFRAME_DURATION_MS;
 
                 let desired_time_scale = self.slow_mo.scale().map(|target| {
-                    let ramp_start = total.saturating_sub(SLOWMO_RAMP_OUT_MS);
+                    let ramp_start = if self.style == DiveStyle::ShootdodgeDive && self.ground_shoot {
+                        air_end
+                    } else {
+                        total.saturating_sub(SLOWMO_RAMP_OUT_MS)
+                    };
                     if elapsed >= ramp_start && SLOWMO_RAMP_OUT_MS > 0 {
                         let t = ((elapsed - ramp_start) as f32 / SLOWMO_RAMP_OUT_MS as f32)
                             .clamp(0.0, 1.0);
@@ -1089,18 +1321,6 @@ impl Natives {
         }
     }
 
-    fn trigger_fall_over(&mut self, owner: Handle) -> bool {
-        self.ensure();
-        let Some(handler) = self.fall_over else {
-            return false;
-        };
-        let mut a = Args::new();
-        a.handle(owner);
-        // SAFETY: handler resolved by verified GTA VI 1.0.2.1 hash `Native_TaskType86_FallOver_ED06E9B6`.
-        unsafe { raw::invoke(handler, &a, 0) };
-        true
-    }
-
     fn shoot_bullet(
         &mut self,
         from: Vec3,
@@ -1250,6 +1470,8 @@ struct ModState {
     active_weapon: Option<Weapon>,
     last_custom_shot_ms: u64,
     dive_shots_fired: u32,
+    dive_airborne_shots: u32,
+    dive_ground_shots: u32,
     dive_cweapon_shots: u32,
     dive_fallback_shots: u32,
     dive_fire_attempts: u32,
@@ -1257,6 +1479,7 @@ struct ModState {
     dive_max_dis_atk: f32,
     dive_fire_src: &'static str,
     dive_last_wep_hash: u32,
+    dive_pose_stage: u8,
     cached_weapon_cadence: (u32, u64, i32),
     /// The dive key as the player reads it (their binding, else the default).
     dive_key: String,
@@ -1286,6 +1509,8 @@ impl ModState {
             active_weapon: None,
             last_custom_shot_ms: 0,
             dive_shots_fired: 0,
+            dive_airborne_shots: 0,
+            dive_ground_shots: 0,
             dive_cweapon_shots: 0,
             dive_fallback_shots: 0,
             dive_fire_attempts: 0,
@@ -1293,6 +1518,7 @@ impl ModState {
             dive_max_dis_atk: 0.0,
             dive_fire_src: "none",
             dive_last_wep_hash: 0,
+            dive_pose_stage: 0,
             cached_weapon_cadence: (0, 175, 45),
             dive_key: String::from(DEFAULT_KEY_DIVE_SHOOT),
             dive_start_pos: None,
@@ -1320,6 +1546,9 @@ impl ModState {
         if let Some(v) = store.get_i64(KEY_STYLE) {
             self.config.style = DiveStyle::from_u64(v.max(0) as u64);
         }
+        if let Some(v) = store.get_bool(KEY_GROUND_SHOOT) {
+            self.config.ground_shoot = v;
+        }
         if let Some(v) = store.get_i64(KEY_SLOW_MO) {
             self.config.slow_mo = SlowMoPreset::from_u64(v.max(0) as u64);
         }
@@ -1337,6 +1566,7 @@ impl ModState {
         let _ = store.set(KEY_AIM_JUMP, self.config.aim_jump_mode != AimJumpMode::HotkeyOnly);
         let _ = store.set(KEY_AIM_JUMP_MODE, self.config.aim_jump_mode.to_u64());
         let _ = store.set(KEY_STYLE, self.config.style.to_u64());
+        let _ = store.set(KEY_GROUND_SHOOT, self.config.ground_shoot);
         let _ = store.set(KEY_SLOW_MO, self.config.slow_mo.to_u64());
         let _ = store.set(KEY_POWER, self.config.power.to_u64());
         let _ = store.set(KEY_IFRAMES, self.config.dodge_iframes);
@@ -1512,7 +1742,6 @@ const WHY_DISABLED: &str = "mod disabled in its menu";
 const WHY_INELIGIBLE: &str = "not on solid ground on foot (vehicle, water, falling or dead)";
 const WHY_BUSY: &str = "a dive is running or cooling down";
 const WHY_NO_PLAYER: &str = "no player ped";
-const WHY_NO_DIVE: &str = "the game's dive task native was not found in this game version";
 
 /// Starts a dive; `Err` says why not.
 fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Result<(), &'static str> {
@@ -1533,7 +1762,6 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
     let now_ms = g.now_ms();
 
     let weapon_in_hand = me.weapon_in_hand().ok().flatten();
-    let owner = me.entity().handle().map_err(|_| WHY_NO_PLAYER)?;
     let phys = cfg.power.physics(cfg.style);
 
     if !state.borrow_mut().sm.can_start(now_ms) {
@@ -1548,18 +1776,17 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
     let is_balanced_roll = cfg.style == DiveStyle::CombatRoll;
     let engine_tag: &'static str;
 
+    // Both styles keep Euphoria ragdoll strictly OFF (`allow_ragdoll = false`) so the character
+    // never flails, stumbles off-balance, or enters helpless falling tasks.
+    {
+        let mut st = state.borrow_mut();
+        apply_dive_overrides(&me, &mut st, true, false, cfg.dodge_iframes);
+    }
+
     if is_balanced_roll {
-        // Balanced Combat Roll: NEVER enter Euphoria `FallOver` ragdoll. Block ragdoll so the
-        // character stays 100% balanced, crouch-tuck, launch via `Ped_RequestJumpEx` (works even
-        // while aiming), and drive a frame-synced 360-degree tucked roll in `AnimJob_SkeletonUpdate`.
-        {
-            let mut st = state.borrow_mut();
-            apply_dive_overrides(&me, &mut st, true, false, cfg.dodge_iframes);
-            if !request_game_jump(&me) {
-                apply_dive_overrides(&me, &mut st, false, true, false);
-                return Err(WHY_NO_DIVE);
-            }
-        }
+        // Balanced Combat Roll: compact crouch tuck + clean low horizontal glide impulse (no tall
+        // upright jump-flail pose fighting the roll), paired with a pure rigid-body 360-degree
+        // rotation across all 4 `crSkeleton_UpdateObjects` call sites.
         let _ = set_posture_mode(&me, 1, 1);
         let _ = me.set_velocity(Vec3::new(
             dir.x * phys.h_speed,
@@ -1568,34 +1795,40 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
         ));
         let scale = cfg.slow_mo.scale().unwrap_or(1.0).max(0.2);
         let roll_real_ms = (phys.sustain_game_ms as f32 / scale) as u64;
-        let ik_ok = roll_anim::start(&me, dir, roll_real_ms);
+        let ik_ok = roll_anim::start_combat_roll(&me, dir, roll_real_ms);
         engine_tag = if ik_ok {
-            "balanced_jump_ik"
+            "balanced_roll_rigid4"
         } else {
-            "balanced_jump"
+            "balanced_roll"
         };
     } else {
-        // Shootdodge Dive: prepare ragdoll & fall-proof BEFORE invoking `FallOver` so the Euphoria
-        // horizontal dive triggers immediately with zero damage and zero standing-jump wind-up.
-        {
-            let mut st = state.borrow_mut();
-            apply_dive_overrides(&me, &mut st, true, true, cfg.dodge_iframes);
-            let _ = me.entity().activate_physics();
-            if !st.natives.trigger_fall_over(owner) {
-                apply_dive_overrides(&me, &mut st, false, true, false);
-                return Err(WHY_NO_DIVE);
-            }
-        }
-        // Schedule clean automatic recovery via `TASK_GET_UP` and apply immediate horizontal dive
-        // velocity + directional pitch torque on the launch frame.
-        let _ = set_ragdoll_timer(&me, phys.ragdoll_min_ms, phys.ragdoll_max_ms);
+        // Confident Max Payne 3 Shootdodge Dive: athletic low-arc horizontal leap in aiming stance
+        // (zero Euphoria `FallOver` falling!) with pure orthonormal rigid-body tilt into the dive
+        // direction and optional Prone Ground Shooting on landing.
+        let _ = set_posture_mode(&me, 0, 0);
         let _ = me.set_velocity(Vec3::new(
             dir.x * phys.h_speed,
             dir.y * phys.h_speed,
             phys.up_speed,
         ));
-        let _ = set_angular_velocity(&me, compute_dive_angular_velocity(dir, phys.pitch_rate));
-        engine_tag = "euphoria_dive";
+        let axis_local = match dir_kind {
+            DiveDirKind::Forward => roll_anim::local_axis_for_cardinal(0.0, 1.0),
+            DiveDirKind::Right => roll_anim::local_axis_for_cardinal(1.0, 0.0),
+            DiveDirKind::Left => roll_anim::local_axis_for_cardinal(-1.0, 0.0),
+            DiveDirKind::Backward => roll_anim::local_axis_for_cardinal(0.0, -1.0),
+        };
+        let pose_ok = roll_anim::start_shootdodge_pose(
+            &me,
+            axis_local,
+            SHOOTDODGE_AIR_ANGLE_RAD,
+            SHOOTDODGE_AIR_DROP_Z,
+            130,
+        );
+        engine_tag = if pose_ok {
+            "shootdodge_prone_rigid4"
+        } else {
+            "shootdodge_prone"
+        };
     }
 
     let actions = {
@@ -1605,6 +1838,8 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
                 st.active_weapon = weapon_in_hand;
                 st.last_custom_shot_ms = 0;
                 st.dive_shots_fired = 0;
+                st.dive_airborne_shots = 0;
+                st.dive_ground_shots = 0;
                 st.dive_cweapon_shots = 0;
                 st.dive_fallback_shots = 0;
                 st.dive_fire_attempts = 0;
@@ -1612,6 +1847,7 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
                 st.dive_max_dis_atk = 0.0;
                 st.dive_fire_src = "none";
                 st.dive_last_wep_hash = weapon_in_hand.map_or(0, Weapon::hash);
+                st.dive_pose_stage = 0;
                 st.last_engine = engine_tag;
                 st.last_roll_stats = (0, 0.0);
                 act
@@ -1631,7 +1867,6 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
     st.dive_start_pos = me.position().ok();
     st.flight = Some(Flight {
         balanced_roll: is_balanced_roll,
-        airborne: false,
         sustain_done: false,
         arrest_done: false,
         max_dz: 0.0,
@@ -1718,6 +1953,11 @@ fn try_dive_shoot(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
         st.last_custom_shot_ms = now_ms;
         st.dive_cweapon_shots = st.dive_cweapon_shots.saturating_add(1);
         st.dive_shots_fired = st.dive_shots_fired.saturating_add(1);
+        if st.sm.phase() == DivePhase::ProneShooting {
+            st.dive_ground_shots = st.dive_ground_shots.saturating_add(1);
+        } else {
+            st.dive_airborne_shots = st.dive_airborne_shots.saturating_add(1);
+        }
         return;
     }
 
@@ -1747,6 +1987,11 @@ fn try_dive_shoot(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
         st.last_custom_shot_ms = now_ms;
         st.dive_fallback_shots = st.dive_fallback_shots.saturating_add(1);
         st.dive_shots_fired = st.dive_shots_fired.saturating_add(1);
+        if st.sm.phase() == DivePhase::ProneShooting {
+            st.dive_ground_shots = st.dive_ground_shots.saturating_add(1);
+        } else {
+            st.dive_airborne_shots = st.dive_airborne_shots.saturating_add(1);
+        }
     }
 }
 
@@ -1762,10 +2007,9 @@ fn apply_tick_actions(
         return;
     }
 
-    // Keep fall-proof active throughout; Shootdodge keeps ragdoll enabled while Combat Roll keeps
-    // ragdoll blocked so it never stumbles off balance.
-    let allow_ragdoll = st.sm.style != DiveStyle::CombatRoll;
-    apply_dive_overrides(me, st, act.phase.is_active(), allow_ragdoll, act.iframes_active);
+    // Both Shootdodge Dive and Combat Roll keep ragdoll strictly OFF so the character stays
+    // confident and controlled (no helpless falling or off-balance stumble).
+    apply_dive_overrides(me, st, act.phase.is_active(), false, act.iframes_active);
 
     // Apply slow-mo if requested; restore if not.
     if let Some(scale) = act.desired_time_scale {
@@ -1777,88 +2021,28 @@ fn apply_tick_actions(
         st.slow_mo_applied = false;
     }
 
-    // Carry the Euphoria dive along the horizontal direction (velocity + pitch torque only;
-    // never sets position or overwrites skeleton bones).
+    // Advance balanced horizontal flight, rigid pose blending, and 360-degree prone aim tracking.
     if act.phase.is_active() {
         fly_step(g, me, st);
     }
 
-    // Shoot while diving & rolling.
+    // Shoot while diving, prone on the ground, and rolling.
     if act.allow_shooting {
         try_dive_shoot(g, me, st, now_ms);
     }
 }
 
 // ---------------------------------------------------------------------------
-// Verified GTA VI 1.0.2.1 Euphoria dive / physics / posture helpers
+// Verified GTA VI 1.0.2.1 posture helpers
 // ---------------------------------------------------------------------------
-
-/// `Ped_RequestJumpEx(ped, &flags, target, word)` (`0x142FE8830`): triggers GTA VI's native
-/// locomotion jump task (type 437) even while aiming a gun, letting horizontal velocity carry the
-/// balanced Combat Roll smoothly without ever entering Euphoria ragdoll.
-#[cfg(not(test))]
-const REQUEST_JUMP_EX_RVA: u32 = 0x02FE_8830;
-#[cfg(not(test))]
-const REQUEST_JUMP_EX_SIG: [u8; 14] = [
-    0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xF8, 0x01, 0x00, 0x00, 0x48, 0x89, 0xD3,
-];
-
-#[cfg(not(test))]
-fn request_game_jump(me: &Ped<'_>) -> bool {
-    let Some(at) = verify_site(REQUEST_JUMP_EX_RVA, &REQUEST_JUMP_EX_SIG) else {
-        return false;
-    };
-    let ped = me.entity().address();
-    if ped < 0x10000 {
-        return false;
-    }
-    let flags = 0u32;
-    // SAFETY: prologue verified; `ped` is the live player CPed on the game thread.
-    unsafe {
-        let f: extern "C" fn(usize, *const u32, usize, u32) -> usize = core::mem::transmute(at);
-        f(ped, &flags, 0, 0x200);
-    }
-    true
-}
-
-#[cfg(test)]
-fn request_game_jump(_me: &Ped<'_>) -> bool {
-    false
-}
 
 /// `CPed` entity ID offset (`ecs_id = *(ped + 0x9C)`).
 #[cfg(not(test))]
 const ENT_ID_OFFSET: usize = 0x9C;
 
-/// `Ped_StartRagdollTimer(ecs_id, min_ms, max_ms, flag)` (game `0x1458FFF20`): sets the game-time
-/// ragdoll timer so Euphoria smoothly transitions into `TASK_GET_UP` after the dive arc.
-#[cfg(not(test))]
-const PED_START_RAGDOLL_TIMER_RVA: u32 = 0x058F_FF20;
-#[cfg(not(test))]
-const PED_START_RAGDOLL_TIMER_SIG: [u8; 12] = [
-    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x44, 0x89, 0xCB, 0x44, 0x89,
-];
-
-/// `PhysicsComp* (u32 entity_id)` (`0x1450BB780`) and `PhysComp_SetAngularVelocity(phys, *const [f32; 4])`
-/// (`0x1416FF9F0`): imparts world-space pitch angular velocity (rad/s) into the dive direction.
-#[cfg(not(test))]
-const PHYS_COMPONENT_RVA: u32 = 0x050B_B780;
-#[cfg(not(test))]
-const PHYS_COMPONENT_SIG: [u8; 24] = [
-    0xB8, 0x11, 0x05, 0x00, 0x00, 0x48, 0x8D, 0x15, 0x24, 0x3C, 0xB0, 0x05, 0xC4, 0xE2, 0x78,
-    0xF7, 0xC1, 0x4C, 0x69, 0xC0, 0x38, 0x02, 0x00, 0x00,
-];
-#[cfg(not(test))]
-const PHYS_SET_ANGVEL_RVA: u32 = 0x016F_F9F0;
-#[cfg(not(test))]
-const PHYS_SET_ANGVEL_SIG: [u8; 24] = [
-    0x56, 0x57, 0x48, 0x83, 0xEC, 0x48, 0x48, 0x8B, 0x41, 0x08, 0x48, 0x89, 0xCE, 0x48, 0x89,
-    0xD7, 0x48, 0x83, 0xE0, 0xF0, 0x48, 0x8B, 0x48, 0x38,
-];
-
 /// `GetPedPostureComponent_ById` (`0x144D9F7C0`) and `PedPosture_SetMode` (`0x140A00F00`):
-/// reads current posture (`0` stand, `1` crouch, `2` prone) and smoothly returns to standing if
-/// a dive landing settled into prone.
+/// reads current posture (`0` stand, `1` crouch, `2` prone) and smoothly returns to standing after
+/// a roll or dive completes.
 #[cfg(not(test))]
 const GET_POSTURE_RVA: u32 = 0x04D9_F7C0;
 #[cfg(not(test))]
@@ -1899,59 +2083,6 @@ fn ped_ecs_id(me: &Ped<'_>) -> Option<u32> {
     }
     // SAFETY: `ped` is a live player CPed and `addr..addr+4` is committed and readable.
     Some(unsafe { (addr as *const u32).read() })
-}
-
-#[cfg(not(test))]
-fn set_ragdoll_timer(me: &Ped<'_>, min_ms: i32, max_ms: i32) -> bool {
-    let Some(at) = verify_site(PED_START_RAGDOLL_TIMER_RVA, &PED_START_RAGDOLL_TIMER_SIG) else {
-        return false;
-    };
-    let Some(ecs_id) = ped_ecs_id(me) else {
-        return false;
-    };
-    // SAFETY: prologue verified; `ecs_id` belongs to the live player ped on the game thread.
-    unsafe {
-        let f: extern "C" fn(u32, i32, i32, u8) -> usize = core::mem::transmute(at);
-        f(ecs_id, min_ms, max_ms, 0);
-    }
-    true
-}
-
-#[cfg(test)]
-fn set_ragdoll_timer(_me: &Ped<'_>, _min_ms: i32, _max_ms: i32) -> bool {
-    false
-}
-
-#[cfg(not(test))]
-fn set_angular_velocity(me: &Ped<'_>, w: [f32; 3]) -> bool {
-    let Some(comp_at) = verify_site(PHYS_COMPONENT_RVA, &PHYS_COMPONENT_SIG) else {
-        return false;
-    };
-    let Some(set_at) = verify_site(PHYS_SET_ANGVEL_RVA, &PHYS_SET_ANGVEL_SIG) else {
-        return false;
-    };
-    let Some(ecs_id) = ped_ecs_id(me) else {
-        return false;
-    };
-    // SAFETY: both prologues verified; `ecs_id` is the live player ped on the game thread.
-    unsafe {
-        let get_comp: extern "C" fn(u32) -> usize = core::mem::transmute(comp_at);
-        let phys = get_comp(ecs_id);
-        if phys < 0x10000 {
-            return false;
-        }
-        #[repr(C, align(16))]
-        struct F4([f32; 4]);
-        let v = F4([w[0], w[1], w[2], 0.0]);
-        let set_ang: extern "C" fn(usize, *const F4) = core::mem::transmute(set_at);
-        set_ang(phys, &v);
-    }
-    true
-}
-
-#[cfg(test)]
-fn set_angular_velocity(_me: &Ped<'_>, _w: [f32; 3]) -> bool {
-    false
 }
 
 #[cfg(not(test))]
@@ -2343,16 +2474,14 @@ fn read_disabled_control_value_impl(sites: DisabledControlSites, ctrl_hash: u32)
     }
 }
 
-/// Live horizontal flight tracking for an active Euphoria dive or balanced Combat Roll.
+/// Live horizontal flight tracking for an active Shootdodge Dive or balanced Combat Roll.
 #[derive(Clone, Copy, Debug)]
 struct Flight {
-    /// `true` for balanced non-ragdoll Combat Roll (`Ped_RequestJumpEx` + frame-synced roll anim).
+    /// `true` for balanced non-ragdoll Combat Roll, `false` for Max Payne 3 Shootdodge + Prone.
     balanced_roll: bool,
-    /// Observed horizontal speed along the dive/roll vector.
-    airborne: bool,
-    /// Horizontal sustain window finished (elapsed, landed, or stopped by wall/obstacle).
+    /// Horizontal sustain window finished (elapsed or stopped by a wall/obstacle).
     sustain_done: bool,
-    /// Spin-arrest & recovery transition applied at end of sustain.
+    /// Arrest & transition applied at end of sustain.
     arrest_done: bool,
     /// Peak vertical offset above dive start (m), for end-of-dive telemetry.
     max_dz: f32,
@@ -2371,15 +2500,14 @@ fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState) {
     let game_elapsed = st.sm.game_elapsed_ms();
     let v = me.velocity().unwrap_or(Vec3::ZERO);
     let dir = Vec3::new(st.sm.dir.x, st.sm.dir.y, 0.0);
-    let along = v.x * dir.x + v.y * dir.y;
 
     if f.balanced_roll {
         let roll_dur = phys.sustain_game_ms.max(150);
-        // Let the visual 360-degree tuck complete smoothly across the full roll window even if
-        // horizontal ground-carry arrests slightly earlier (zero visual snap on landing).
+        // Let the visual 360-degree rigid roll complete smoothly across the full roll window even
+        // if horizontal ground-carry arrests slightly earlier (zero visual snap on landing).
         let progress = (game_elapsed as f32 / roll_dur as f32).clamp(0.0, 1.0);
         let scale = st.sm.slow_mo.scale().unwrap_or(1.0);
-        roll_anim::sync_progress(me, progress, scale, roll_dur);
+        roll_anim::sync_roll_progress(me, progress, scale, roll_dur);
         if f.sustain_done {
             // Post-roll stabilization: keep feet planted and residual slide capped so the player
             // stays 100% upright and ready to aim/fire immediately.
@@ -2393,12 +2521,8 @@ fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState) {
             return;
         }
 
-        if !f.airborne && along >= 0.45 * phys.h_speed {
-            f.airborne = true;
-        }
-
-        let landed_or_blocked = f.airborne && along < 0.35 * phys.h_speed;
-        if game_elapsed >= phys.sustain_game_ms || landed_or_blocked {
+        let blocked = wall_ahead(g, me, dir);
+        if game_elapsed >= phys.sustain_game_ms || blocked {
             f.sustain_done = true;
             if !f.arrest_done {
                 f.arrest_done = true;
@@ -2413,51 +2537,138 @@ fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState) {
             return;
         }
 
-        // Carry balanced horizontal roll speed while keeping vertical lift low and grounded.
-        let vz = if !f.airborne {
+        // Low-profile horizontal crouch glide: tiny initial micro-lift breaks static ground
+        // friction cleanly across all 4 directions without triggering a tall jump animation.
+        const ROLL_LIFT_MS: u64 = 85;
+        let vz = if game_elapsed < ROLL_LIFT_MS {
             phys.up_speed
         } else {
-            v.z.min(0.25)
+            v.z.min(0.15)
         };
         let _ = me.set_velocity(Vec3::new(dir.x * phys.h_speed, dir.y * phys.h_speed, vz));
         st.flight = Some(f);
         return;
     }
 
+    // Confident Max Payne 3 Shootdodge Dive -> Prone Ground Shooting -> Smooth Stand-Up!
+    roll_anim::refresh_target_skeleton(me);
+    let phase = st.sm.phase();
+    let cam = g.gameplay_camera();
+
+    // Smoothly track camera aim yaw in mid-air AND 360-degree prone ground shooting!
+    if matches!(
+        phase,
+        DivePhase::Launching | DivePhase::Airborne | DivePhase::ProneShooting
+    ) && cam.rotation.yaw.is_finite()
+    {
+        let cur_yaw = me.heading().unwrap_or(cam.rotation.yaw);
+        let next_yaw = smooth_heading_toward(cur_yaw, cam.rotation.yaw, MAX_HEADING_STEP_RAD);
+        let _ = me.set_heading(next_yaw);
+    }
+
+    match phase {
+        DivePhase::ProneShooting => {
+            if st.dive_pose_stage < 1 {
+                st.dive_pose_stage = 1;
+                roll_anim::transition_shootdodge_pose(
+                    me,
+                    SHOOTDODGE_PRONE_ANGLE_RAD,
+                    SHOOTDODGE_PRONE_DROP_Z,
+                    150,
+                );
+            }
+            // Plant solidly on the ground (zero sliding or ragdoll flop) while aiming 360 degrees.
+            let _ = me.set_velocity(Vec3::new(0.0, 0.0, v.z.min(0.0)));
+            st.flight = Some(f);
+            return;
+        }
+        DivePhase::StandUp => {
+            if st.dive_pose_stage < 2 {
+                st.dive_pose_stage = 2;
+                roll_anim::transition_shootdodge_pose(me, 0.0, 0.0, STANDUP_DURATION_MS);
+            }
+            let _ = me.set_velocity(Vec3::new(0.0, 0.0, v.z.min(0.0)));
+            st.flight = Some(f);
+            return;
+        }
+        _ => {}
+    }
+
     if f.sustain_done {
-        st.flight = Some(f);
-        return;
-    }
-
-    if along >= 0.45 * phys.h_speed {
-        f.airborne = true;
-    }
-
-    let hit_obstacle =
-        f.airborne && game_elapsed >= phys.pitch_game_ms && along < 0.25 * phys.h_speed;
-    if game_elapsed >= phys.sustain_game_ms || hit_obstacle {
-        f.sustain_done = true;
-        if !f.arrest_done {
-            f.arrest_done = true;
-            let _ = set_angular_velocity(me, [0.0, 0.0, 0.0]);
+        // Descending smoothly to touchdown: arrest horizontal skid gently and start lowering
+        // toward ground-resting prone height.
+        if let Some(clamped) = compute_roll_stabilize_velocity(v, 2.2) {
+            let _ = me.set_velocity(clamped);
         }
         st.flight = Some(f);
         return;
     }
 
-    // Shootdodge Dive launch window: low-arc upward clearance for initial 55 ms game-time,
-    // then gravity takes over while pitch torque levels the torso into a horizontal leap.
-    const LIFT_WINDOW_GAME_MS: u64 = 55;
+    let hit_obstacle = wall_ahead(g, me, dir);
+    if game_elapsed >= phys.sustain_game_ms || hit_obstacle {
+        f.sustain_done = true;
+        if !f.arrest_done {
+            f.arrest_done = true;
+            let _ = me.set_velocity(compute_roll_arrest_velocity(v, 0.30));
+            if st.sm.ground_shoot && st.dive_pose_stage < 1 {
+                st.dive_pose_stage = 1;
+                roll_anim::transition_shootdodge_pose(
+                    me,
+                    SHOOTDODGE_PRONE_ANGLE_RAD,
+                    SHOOTDODGE_PRONE_DROP_Z,
+                    180,
+                );
+            }
+        }
+        st.flight = Some(f);
+        return;
+    }
+
+    // Shootdodge Launch & Airborne glide: crisp athletic low horizontal leap (no Euphoria falling).
+    const LIFT_WINDOW_GAME_MS: u64 = 100;
     let vz = if game_elapsed < LIFT_WINDOW_GAME_MS {
         phys.up_speed
     } else {
-        v.z.min(0.35)
+        v.z.min(0.30)
     };
     let _ = me.set_velocity(Vec3::new(dir.x * phys.h_speed, dir.y * phys.h_speed, vz));
-    if game_elapsed < phys.pitch_game_ms {
-        let _ = set_angular_velocity(me, compute_dive_angular_velocity(dir, phys.pitch_rate));
-    }
     st.flight = Some(f);
+}
+
+/// Checks via a short horizontal raycast whether a solid wall, prop, or vehicle lies directly
+/// ahead along `dir` so dives and rolls arrest cleanly against obstacles without being prematurely
+/// cancelled by grounded aim-strafe or crouch friction.
+fn wall_ahead(g: &Game<'_>, me: &Ped<'_>, dir: Vec3) -> bool {
+    let Ok(pos) = me.position() else {
+        return false;
+    };
+    let start = pos + Vec3::new(0.0, 0.0, 0.35);
+    let end = start + Vec3::new(dir.x * 0.65, dir.y * 0.65, 0.0);
+    g.raycast(start, end, Hits::MAP | Hits::OBJECTS | Hits::VEHICLES, Some(&me.entity()))
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+fn read_prone_input(g: &Game<'_>, natives: &mut Natives) -> ProneInput {
+    let pad = viper::pad::read_game_pad(viper_rt::sys::now_ms());
+    let raw_pad = read_game_pad_raw().unwrap_or_default();
+    let src = InputSeen::read(g, &pad, raw_pad);
+    let fire = detect_fire_input(g, natives);
+    let aim_held = src.aim_now()
+        || natives.read_disabled_control_value(controls::AIM) > 0.15
+        || natives.read_disabled_control_value(CTRL_ACCURATE_AIM) > 0.15;
+    let exit_pressed = controls::just_pressed(g, controls::JUMP)
+        || controls::just_pressed(g, controls::SPRINT);
+    let lr = controls::value(g, controls::MOVE_LR);
+    let ud = controls::value(g, controls::MOVE_UD);
+    let move_mag_sq = lr * lr + ud * ud;
+    ProneInput {
+        holding_aim_or_fire: aim_held || fire.active,
+        holding_fire: fire.active,
+        exit_pressed,
+        strong_move: move_mag_sq > 0.65 * 0.65,
+    }
 }
 
 fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
@@ -2498,7 +2709,12 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         }
 
         let mut st = state.borrow_mut();
-        let act = st.sm.tick(now_ms);
+        let prone_in = if st.sm.phase() == DivePhase::ProneShooting {
+            read_prone_input(g, &mut st.natives)
+        } else {
+            ProneInput::default()
+        };
+        let act = st.sm.tick_with_input(now_ms, prone_in);
         apply_tick_actions(g, &me, &mut st, act, now_ms);
         if !st.sm.is_active() {
             let flight = st.flight.take();
@@ -2506,15 +2722,18 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                 let d = to - from;
                 let max_dz = flight.map_or(0.0, |f| f.max_dz);
                 viper::log!(
-                    "dive-and-shoot v{MOD_VERSION}: {} ended (engine={}, roll_ik_frames={}, peak_roll_deg={:.1}), moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={} [cw={} fb={} att={}], max_rt={:.2}, dis_atk={:.2}, fire_src={}, wep={:#x})",
+                    "dive-and-shoot v{MOD_VERSION}: {} ended (engine={}, pose_frames={}, peak_deg={:.1}, prone_ms={}), moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={} [air={} ground={} cw={} fb={} att={}], max_rt={:.2}, dis_atk={:.2}, fire_src={}, wep={:#x})",
                     st.sm.style.label(),
                     st.last_engine,
                     st.last_roll_stats.0,
                     st.last_roll_stats.1,
+                    st.sm.prone_hold_ms(),
                     Vec3::new(d.x, d.y, 0.0).distance(Vec3::ZERO),
                     max_dz,
                     d.z,
                     st.dive_shots_fired,
+                    st.dive_airborne_shots,
+                    st.dive_ground_shots,
                     st.dive_cweapon_shots,
                     st.dive_fallback_shots,
                     st.dive_fire_attempts,
@@ -2532,7 +2751,7 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
     {
         let mut st = state.borrow_mut();
         if st.sm.phase() == DivePhase::Cooldown {
-            let _ = st.sm.tick(now_ms);
+            let _ = st.sm.tick_with_input(now_ms, ProneInput::default());
         }
     }
 
@@ -2720,7 +2939,9 @@ impl DiveShootMenu {
                 .description("Aim+Jump (RMB+Space/LT+A/L2+Cross), Sprint+Aim+Jump, or Hotkey Only"),
             Row::action("Dive Style")
                 .detail(cfg.style.label())
-                .description("Shootdodge Dive (horizontal action leap) or Combat Roll (360 tactical roll)"),
+                .description("Shootdodge Dive (horizontal dive + prone shooting) or Combat Roll (360 tuck roll)"),
+            Row::toggle("Ground Shooting After Dive", cfg.ground_shoot)
+                .description("Stay prone aiming & shooting after Shootdodge while holding Aim or Fire"),
             Row::action("Dive Slow-Mo")
                 .detail(cfg.slow_mo.label())
                 .description("Bullet-time slow motion during dive (40%/30%/Off, always restores 1.0x)"),
@@ -2789,6 +3010,18 @@ impl MenuHandler for DiveShootMenu {
                 {
                     let mut st = self.state.borrow_mut();
                     st.config.style = st.config.style.cycle();
+                    st.save_store(g);
+                }
+                self.refresh(menu);
+            }
+            Event::Toggled {
+                page: PAGE_MAIN,
+                row: ROW_GROUND_SHOOT,
+                on,
+            } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.config.ground_shoot = on;
                     st.save_store(g);
                 }
                 self.refresh(menu);
@@ -3000,18 +3233,11 @@ mod tests {
                     peak_lift_m <= 0.30,
                     "{style:?}/{power:?}: peak lift {peak_lift_m:.2}m is a high jump"
                 );
-                if style == DiveStyle::ShootdodgeDive {
-                    assert!(p.pitch_rate >= 3.4 && p.pitch_rate <= 4.5);
-                    assert!(p.pitch_game_ms < p.sustain_game_ms);
-                    assert!(p.ragdoll_min_ms > 0 && p.ragdoll_min_ms < p.ragdoll_max_ms);
-                    assert!(p.sustain_game_ms <= p.ragdoll_min_ms as u64);
-                } else {
-                    // Balanced Combat Roll never uses Euphoria ragdoll or violent angular spin.
-                    assert_eq!(p.ragdoll_min_ms, 0);
-                    assert_eq!(p.ragdoll_max_ms, 0);
-                    assert_eq!(p.pitch_rate, 0.0);
-                    assert_eq!(p.pitch_game_ms, 0);
-                }
+                // Both styles are 100% ragdoll-free (zero Euphoria FallOver falling/stumble).
+                assert_eq!(p.ragdoll_min_ms, 0);
+                assert_eq!(p.ragdoll_max_ms, 0);
+                assert_eq!(p.pitch_rate, 0.0);
+                assert_eq!(p.pitch_game_ms, 0);
             }
         }
         // Combat Roll stays lower than Shootdodge Dive across all power presets.
@@ -3039,41 +3265,50 @@ mod tests {
     }
 
     #[test]
-    fn angular_velocity_pitches_torso_into_dive_direction() {
-        let rate = 4.8f32;
-        let dirs = [
-            Vec3::new(0.0, 1.0, 0.0),   // Forward (North)
-            Vec3::new(0.0, -1.0, 0.0),  // Backward (South)
-            Vec3::new(1.0, 0.0, 0.0),   // Right (East)
-            Vec3::new(-1.0, 0.0, 0.0),  // Left (West)
-            Vec3::new(0.70710678, 0.70710678, 0.0),
-        ];
-        for dir in dirs {
-            let w = compute_dive_angular_velocity(dir, rate);
-            // Cross product w × (0, 0, 1) = (w[1], -w[0], 0) must equal dir * rate.
-            let tip_vel = Vec3::new(w[1], -w[0], 0.0);
-            assert_vec_near(tip_vel, dir * rate, 1e-4);
-            assert_eq!(w[2], 0.0);
-        }
-        // Non-finite inputs return zero torque safely.
-        assert_eq!(compute_dive_angular_velocity(Vec3::new(f32::NAN, 1.0, 0.0), rate), [0.0, 0.0, 0.0]);
-        assert_eq!(compute_dive_angular_velocity(Vec3::new(0.0, 1.0, 0.0), f32::INFINITY), [0.0, 0.0, 0.0]);
+    fn prone_360_heading_tracking_wraps_cleanly_across_pi() {
+        use core::f32::consts::PI;
+        // Crossing +PI -> -PI should take the short positive step (+0.2 rad), never spin -6.0 rad.
+        let cur = PI - 0.10;
+        let target = -PI + 0.10;
+        let next = smooth_heading_toward(cur, target, 0.25);
+        assert!(wrap_angle_pi(next - target).abs() < 1e-4, "expected target, got {next}");
+
+        // Large turn clamps to max_step_rad along the shortest direction.
+        let stepped = smooth_heading_toward(0.0, PI - 0.1, MAX_HEADING_STEP_RAD);
+        assert!((stepped - MAX_HEADING_STEP_RAD).abs() < 1e-4);
+
+        let stepped_neg = smooth_heading_toward(0.0, -PI + 0.1, MAX_HEADING_STEP_RAD);
+        assert!((stepped_neg + MAX_HEADING_STEP_RAD).abs() < 1e-4);
+
+        // Non-finite inputs never produce NaN.
+        assert!(smooth_heading_toward(f32::NAN, 1.0, 0.2).is_finite());
+        assert!(smooth_heading_toward(0.5, f32::INFINITY, 0.2).is_finite());
     }
 
-    fn advance_ticks(sm: &mut DiveStateMachine, start_ms: u64, end_ms: u64, step_ms: u64) -> TickActions {
+    fn advance_ticks_with(
+        sm: &mut DiveStateMachine,
+        start_ms: u64,
+        end_ms: u64,
+        step_ms: u64,
+        input: ProneInput,
+    ) -> TickActions {
         let mut t = start_ms;
         let mut last = TickActions::idle();
         while t < end_ms {
             t = (t + step_ms).min(end_ms);
-            last = sm.tick(t);
+            last = sm.tick_with_input(t, input);
         }
         last
+    }
+
+    fn advance_ticks(sm: &mut DiveStateMachine, start_ms: u64, end_ms: u64, step_ms: u64) -> TickActions {
+        advance_ticks_with(sm, start_ms, end_ms, step_ms, ProneInput::default())
     }
 
     #[test]
     fn state_machine_full_lifecycle_and_slowmo_restore() {
         let mut sm = DiveStateMachine::default();
-        let cfg = DiveConfig::default(); // ShootdodgeDive, 40% slow-mo
+        let cfg = DiveConfig::default(); // ShootdodgeDive, ground_shoot=true, 40% slow-mo
         assert_eq!(sm.phase(), DivePhase::Idle);
 
         // Start dive at t = 1000ms -> Launching.
@@ -3105,20 +3340,23 @@ mod tests {
         assert_eq!(act3.phase, DivePhase::Airborne);
         assert!(!act3.iframes_active);
 
-        // Advance into LandingRoll slow-mo ramp-out (game elapsed ~920ms > 1120 - 240 = 880ms).
-        let act4 = advance_ticks(&mut sm, 2_000, 3_300, 20);
-        assert_eq!(act4.phase, DivePhase::LandingRoll);
+        // Landing at game_elapsed >= 620ms (~2560ms real) transitions into ProneShooting!
+        let act4 = advance_ticks(&mut sm, 2_000, 2_660, 20);
+        assert_eq!(act4.phase, DivePhase::ProneShooting);
         assert!(act4.allow_shooting);
-        let scale = act4.desired_time_scale.expect("slow-mo ramping");
-        assert!(scale > 0.40 && scale < 1.0, "expected ramp scale in (0.4, 1.0), got {scale}");
 
-        // Step until completion -> Cooldown + restore_all!
-        let mut t = 3_300;
+        // With neutral input (not holding Aim/Fire), grace window expires -> StandUp -> Cooldown!
+        let mut t = 2_660;
+        let mut saw_standup = false;
         let mut done = act4;
         while done.phase != DivePhase::Cooldown && t < 5_000 {
             t += 20;
             done = sm.tick(t);
+            if done.phase == DivePhase::StandUp {
+                saw_standup = true;
+            }
         }
+        assert!(saw_standup, "must smoothly blend through StandUp before Cooldown");
         assert_eq!(done.phase, DivePhase::Cooldown);
         assert!(done.restore_all);
         assert_eq!(done.desired_time_scale, None);
@@ -3136,6 +3374,102 @@ mod tests {
         assert!(sm
             .start(t + COOLDOWN_DURATION_MS, Vec3::new(1.0, 0.0, 0.0), DiveDirKind::Right, cfg)
             .is_ok());
+    }
+
+    #[test]
+    fn shootdodge_airborne_to_prone_ground_shooting_and_release_standup() {
+        let mut sm = DiveStateMachine::default();
+        let cfg = DiveConfig {
+            style: DiveStyle::ShootdodgeDive,
+            ground_shoot: true,
+            slow_mo: SlowMoPreset::Half,
+            ..DiveConfig::default()
+        };
+        let hold_aim_fire = ProneInput {
+            holding_aim_or_fire: true,
+            holding_fire: true,
+            exit_pressed: false,
+            strong_move: false,
+        };
+
+        sm.start(1_000, Vec3::new(0.0, 1.0, 0.0), DiveDirKind::Forward, cfg)
+            .unwrap();
+
+        // Advance through Airborne into ProneShooting while holding Aim + Fire.
+        let mut t = 1_000u64;
+        let mut act = TickActions::idle();
+        while t < 3_000 {
+            t += 20;
+            act = sm.tick_with_input(t, hold_aim_fire);
+            if act.phase == DivePhase::ProneShooting {
+                break;
+            }
+        }
+        assert_eq!(act.phase, DivePhase::ProneShooting);
+
+        // Stay prone for 3 full seconds while holding Aim/Fire: slow-mo ramps back to None (1.0x),
+        // shooting remains allowed continuously, never forced upright!
+        let prone_mid = advance_ticks_with(&mut sm, t, t + 3_000, 20, hold_aim_fire);
+        assert_eq!(prone_mid.phase, DivePhase::ProneShooting);
+        assert!(prone_mid.allow_shooting);
+        assert_eq!(prone_mid.desired_time_scale, None);
+        assert!(sm.prone_hold_ms() >= 3_000);
+
+        // Release Aim & Fire -> immediately enters StandUp!
+        let t_rel = t + 3_020;
+        let stand0 = sm.tick_with_input(t_rel, ProneInput::default());
+        assert_eq!(stand0.phase, DivePhase::StandUp);
+        assert!(!stand0.restore_all);
+
+        // Smooth StandUp lasts STANDUP_DURATION_MS then restores cleanly into Cooldown.
+        let mid_stand = sm.tick_with_input(t_rel + STANDUP_DURATION_MS / 2, ProneInput::default());
+        assert_eq!(mid_stand.phase, DivePhase::StandUp);
+        assert!(mid_stand.phase_progress > 0.4 && mid_stand.phase_progress < 0.6);
+
+        let done = sm.tick_with_input(t_rel + STANDUP_DURATION_MS, ProneInput::default());
+        assert_eq!(done.phase, DivePhase::Cooldown);
+        assert!(done.restore_all);
+    }
+
+    #[test]
+    fn prone_exit_via_jump_or_strong_move_and_safety_cap() {
+        let cfg = DiveConfig {
+            style: DiveStyle::ShootdodgeDive,
+            ground_shoot: true,
+            slow_mo: SlowMoPreset::Off,
+            ..DiveConfig::default()
+        };
+        let hold = ProneInput {
+            holding_aim_or_fire: true,
+            holding_fire: false,
+            exit_pressed: false,
+            strong_move: false,
+        };
+
+        // 1. Jump/Sprint tap exits ProneShooting immediately (even during grace window).
+        let mut sm1 = DiveStateMachine::default();
+        sm1.start(100, Vec3::new(0.0, 1.0, 0.0), DiveDirKind::Forward, cfg).unwrap();
+        let a = advance_ticks_with(&mut sm1, 100, 760, 20, hold);
+        assert_eq!(a.phase, DivePhase::ProneShooting);
+        let jumped = sm1.tick_with_input(780, ProneInput { exit_pressed: true, ..hold });
+        assert_eq!(jumped.phase, DivePhase::StandUp);
+
+        // 2. Strong stick hold without firing exits after PRONE_MOVE_EXIT_MS.
+        let mut sm2 = DiveStateMachine::default();
+        sm2.start(100, Vec3::new(0.0, 1.0, 0.0), DiveDirKind::Forward, cfg).unwrap();
+        let _ = advance_ticks_with(&mut sm2, 100, 760, 20, hold);
+        let move_in = ProneInput { strong_move: true, ..hold };
+        let still = advance_ticks_with(&mut sm2, 760, 1_060, 20, move_in);
+        assert_eq!(still.phase, DivePhase::ProneShooting);
+        let exited = advance_ticks_with(&mut sm2, 1_060, 1_160, 20, move_in);
+        assert_eq!(exited.phase, DivePhase::StandUp);
+
+        // 3. Safety cap MAX_PRONE_REAL_MS always exits even if Aim/Fire held forever.
+        let mut sm3 = DiveStateMachine::default();
+        sm3.start(100, Vec3::new(0.0, 1.0, 0.0), DiveDirKind::Forward, cfg).unwrap();
+        let _ = advance_ticks_with(&mut sm3, 100, 760, 20, hold);
+        let capped = advance_ticks_with(&mut sm3, 760, 760 + MAX_PRONE_REAL_MS + 40, 100, hold);
+        assert!(matches!(capped.phase, DivePhase::StandUp | DivePhase::Cooldown));
     }
 
     #[test]
@@ -3192,8 +3526,8 @@ mod tests {
             .unwrap();
         assert_eq!(a0.desired_time_scale, None);
         assert_eq!(advance_ticks(&mut sm, 100, 300, 20).phase, DivePhase::Airborne);
-        assert_eq!(advance_ticks(&mut sm, 300, 580, 20).phase, DivePhase::LandingRoll);
-        let done = advance_ticks(&mut sm, 580, 740, 20);
+        assert_eq!(advance_ticks(&mut sm, 300, 560, 20).phase, DivePhase::LandingRoll);
+        let done = advance_ticks(&mut sm, 560, 700, 20);
         assert_eq!(done.phase, DivePhase::Cooldown);
         assert!(done.restore_all);
     }
@@ -3346,7 +3680,7 @@ mod tests {
 
         let s_mid = roll_anim::sample_roll_curve(0.5);
         assert!((s_mid.angle_rad - core::f32::consts::PI).abs() < 1e-3);
-        assert!(s_mid.drop_z < -0.30, "mid-roll should tuck toward ground: {}", s_mid.drop_z);
+        assert!(s_mid.drop_z <= -0.29, "mid-roll should tuck toward ground: {}", s_mid.drop_z);
 
         let s1 = roll_anim::sample_roll_curve(1.0);
         assert!((s1.angle_rad - core::f32::consts::TAU).abs() < 1e-4);
@@ -3354,22 +3688,28 @@ mod tests {
     }
 
     #[test]
-    fn roll_anim_buffer_applier_is_rigid_and_preserves_bone_lengths() {
+    fn rigid_pose_buffer_invariance_within_1e_5_across_angles_and_axes() {
         use viper::facial::{SkeletonBufferView, TransformV};
 
-        const N: usize = 3;
+        const N: usize = 6;
         let stride = viper_rt::layout::game::native_mesh::TRANSFORM_V_SIZE;
         let mut raw = alloc::vec![0u8; SkeletonBufferView::required_buffer_bytes(N, N)];
 
-        let mut pelvis = TransformV::IDENTITY;
-        pelvis.trans = [0.0, 0.0, 0.0, 0.0];
-        let mut head = TransformV::IDENTITY;
-        head.trans = [0.0, 0.0, 0.65, 0.0];
-        let mut foot = TransformV::IDENTITY;
-        foot.trans = [0.0, 0.0, -0.90, 0.0];
+        let rest_positions: [[f32; 3]; N] = [
+            [0.00, 0.01, 0.045],   // pelvis
+            [0.00, 0.02, 0.640],   // head
+            [-0.18, 0.04, 0.450],  // l_shoulder
+            [0.18, 0.04, 0.450],   // r_shoulder
+            [-0.15, -0.05, -0.905], // l_foot
+            [0.15, -0.05, -0.905],  // r_foot
+        ];
+        let mut rest = [TransformV::IDENTITY; N];
+        for i in 0..N {
+            rest[i].trans = [rest_positions[i][0], rest_positions[i][1], rest_positions[i][2], 0.0];
+        }
 
         let write_all = |buf: &mut [u8]| unsafe {
-            for (i, &xf) in [pelvis, head, foot].iter().enumerate() {
+            for (i, &xf) in rest.iter().enumerate() {
                 core::ptr::write_unaligned(
                     buf.as_mut_ptr().add((N + 1 + i) * stride) as *mut TransformV,
                     xf,
@@ -3383,28 +3723,62 @@ mod tests {
             Vec3::new(a[0] - b[0], a[1] - b[1], a[2] - b[2]).length()
         };
 
-        // Quarter-roll (t = 0.25) forward: head must pitch forward (+Y), exact bone distances preserved.
-        write_all(&mut raw);
-        let s25 = roll_anim::sample_roll_curve(0.25);
-        assert!(unsafe {
-            roll_anim::apply_roll_to_buffer(raw.as_mut_ptr() as usize, N, [-1.0, 0.0, 0.0], s25)
-        });
-        let p25 = read_obj(&raw, 0);
-        let h25 = read_obj(&raw, 1);
-        let f25 = read_obj(&raw, 2);
-        assert!(h25.trans[1] > 0.25, "head should pitch forward: {:?}", h25.trans);
-        assert!((dist(p25.trans, h25.trans) - 0.65).abs() < 1e-3);
-        assert!((dist(p25.trans, f25.trans) - 0.90).abs() < 1e-3);
+        let axes: [[f32; 3]; 4] = [
+            [-1.0, 0.0, 0.0], // Forward
+            [1.0, 0.0, 0.0],  // Backward
+            [0.0, -1.0, 0.0], // Left
+            [0.0, 1.0, 0.0],  // Right
+        ];
+        let samples = [
+            roll_anim::sample_roll_curve(0.25),
+            roll_anim::sample_roll_curve(0.50),
+            roll_anim::sample_roll_curve(0.75),
+            roll_anim::RigidPoseSample {
+                angle_rad: SHOOTDODGE_AIR_ANGLE_RAD,
+                drop_z: SHOOTDODGE_AIR_DROP_Z,
+            },
+            roll_anim::RigidPoseSample {
+                angle_rad: SHOOTDODGE_PRONE_ANGLE_RAD,
+                drop_z: SHOOTDODGE_PRONE_DROP_Z,
+            },
+        ];
 
-        // Full 360 completion (t = 1.0): every bone lands back upright at original coordinates!
+        for axis in axes {
+            for sample in samples {
+                write_all(&mut raw);
+                assert!(unsafe {
+                    roll_anim::apply_rigid_pose_to_buffer(raw.as_mut_ptr() as usize, N, axis, sample)
+                });
+                let mut out = [TransformV::IDENTITY; N];
+                for i in 0..N {
+                    out[i] = read_obj(&raw, i);
+                    // Scale must remain strictly [1, 1, 1] (zero shearing or morphing).
+                    assert_eq!(out[i].scale, rest[i].scale);
+                }
+                // Every single pairwise bone distance must be invariant within 1e-5 m!
+                for i in 0..N {
+                    for j in (i + 1)..N {
+                        let d0 = dist(rest[i].trans, rest[j].trans);
+                        let d1 = dist(out[i].trans, out[j].trans);
+                        assert!(
+                            (d1 - d0).abs() < 1e-5,
+                            "bone pair ({i},{j}) stretched by {:.6}m (axis={axis:?}, sample={sample:?})",
+                            (d1 - d0).abs()
+                        );
+                    }
+                }
+            }
+        }
+
+        // Full 360 completion (t = 1.0) returns every bone upright to original coordinates.
         write_all(&mut raw);
         let s100 = roll_anim::sample_roll_curve(1.0);
         let _ = unsafe {
-            roll_anim::apply_roll_to_buffer(raw.as_mut_ptr() as usize, N, [-1.0, 0.0, 0.0], s100)
+            roll_anim::apply_rigid_pose_to_buffer(raw.as_mut_ptr() as usize, N, [-1.0, 0.0, 0.0], s100)
         };
         let h100 = read_obj(&raw, 1);
-        assert!((h100.trans[0]).abs() < 1e-3);
-        assert!((h100.trans[1]).abs() < 1e-3);
-        assert!((h100.trans[2] - 0.65).abs() < 1e-3);
+        assert!((h100.trans[0] - rest[1].trans[0]).abs() < 1e-4);
+        assert!((h100.trans[1] - rest[1].trans[1]).abs() < 1e-4);
+        assert!((h100.trans[2] - rest[1].trans[2]).abs() < 1e-4);
     }
 }

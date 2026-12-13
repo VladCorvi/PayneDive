@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.14
+
+- **New: Confident Max Payne 3 Shootdodge + Stay-Prone Ground Aim & Shoot!**
+  - Replaced the helpless Euphoria `FallOver` falling look during **Shootdodge Dive** with a confident, intentional horizontal Max Payne 3 Shootdodge pose (ragdoll blocked, pure orthonormal rigid-body tilt into forward, left, right, or backward dive directions while keeping your firearm aimed toward the live crosshair).
+  - **Prone Ground Shooting After Dive** (new menu toggle, **On** by default): when you land from a Shootdodge Dive, stay prone on the ground for as long as you hold **Aim (`L2 / LT / RMB`)** or **Fire (`R2 / RT / LMB`)** — smoothly sweeping **360 degrees** to track your camera crosshair while firing continuous real rounds (`CWeapon_FireFromArgs`). Slow-mo ramps cleanly back to real time on touchdown.
+  - Releasing Aim & Fire (or tapping Jump/Sprint or pushing strong movement to run) triggers a smooth `0.26s` stand-up blend back to upright control with zero pop or stumble.
+- **Fixed: Combat Roll visual morphing/stretching completely eliminated.**
+  - Upgraded the skeleton hook (`src/roll_anim.rs`) to intercept **all 4** `crSkeleton_UpdateObjects` (`0x04DA_5740`) call sites (`0x0032_9761`, `0x02BB_4564`, `0x048A_B436`, `0x04DA_56C3`) so post-anim/foot-IK passes can never overwrite rotated bones mid-roll, while still coexisting with prologue-detouring mods (`hostage-shield`).
+  - Removed the tall `Ped_RequestJumpEx` upright jump-flail animation from Combat Roll — now uses a compact tucked crouch glide + pure orthonormal SO(3) rigid-body 360-degree roll around the pelvis COM (every inter-bone distance stays invariant within `1e-5 m`, zero stretching or morphing).
+
 ## v0.1.13
 
 - **Fixed: Combat Roll is now 100% balanced — zero off-balance Euphoria stumble or ragdoll flailing.**
