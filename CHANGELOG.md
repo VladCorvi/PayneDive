@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.16
+
+- **Fixed: T-shirt, sleeves, and camo shorts no longer float vertically or stretch ("vertical tent / rabbit ears" artifact) during Combat Roll, Shootdodge Dive, or Prone Crawling!**
+  - Root cause: GTA VI's real-time secondary-motion garment cloth simulation (`SecMotion`, driving all `ped_standard_*_secmo` clothing shaders via `SecMotion_UpdateEntity` `0x0518_B610` -> `SecMotion_GarmentCallback` `0x02B9_C1C0`) simulates loose garments against the unrotated upright entity frame and uploads upright cloth vertices to the GPU with blend weight `1.0`, overriding the rotated skeleton (`crSkeleton::m_Object`).
+  - Added a surgical, player-scoped call-site hook at `0x0518_B72E` (`ForeachGarmentGroup` inside `SecMotion_UpdateEntity`) that routes ONLY the local player ped's garments through GTA VI's built-in disabled-SecMotion fallback (`SecMotion_SetBlendWeight(handle, slot, 0.0f)` + `SecMotion_SetEnabled(handle, false)`) while Combat Roll, Shootdodge Dive, or Prone Crawling is active.
+  - All `ped_standard_*_secmo` garments (T-shirts, sleeves, shorts, jackets, dresses, etc. on both Jason and Lucia) now render 100% from the rotated GPU skinning palette with zero stretching or detachment, every NPC's cloth simulation stays untouched, and live cloth simulation resumes seamlessly once you stand back up.
+
 ## v0.1.15
 
 - **New: Prone Crawling & Shooting on the Ground!**

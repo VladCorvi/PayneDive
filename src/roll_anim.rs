@@ -29,6 +29,37 @@ use viper_rt::layout::game::native_mesh as nm;
 const SKEL_UPDATE_RVA: u32 = 0x04DA_5740;
 const SKEL_CALL_SITES: [u32; 4] = [0x0032_9761, 0x02BB_4564, 0x048A_B436, 0x04DA_56C3];
 
+/// Verified `SecMotion` (RAGE9 secondary-motion garment cloth simulation) call site & helpers in
+/// `game_scarlett_master.exe` 1.0.2.1:
+/// - `SecMotion_UpdateEntity` (`0x0518_B610`) calls `ForeachGarmentGroup` (`0x0005_AEF0`) at
+///   `0x0518_B72E` with `rcx = comp_ext` (`*(usize*)comp_ext == CPed*`), `dl = 0xFF`, and
+///   `r8 = fn_wrapper` (`[capture, SecMotion_GarmentCallback = 0x02B9_C1C0, ...]`).
+/// - During Combat Roll / Shootdodge / Prone, swapping `fn_wrapper[1]` ONLY for our player ped
+///   routes every garment through GTA VI's own built-in disabled-cloth fallback (`weight = 0.0f`
+///   via `SecMotion_SetBlendWeight` `0x04EA_4F30` + `active_flags[idx] = 0` so
+///   `SecMotion_UpdateEntity` calls `SecMotion_SetEnabled(handle, false)` at `0x0518_B74B`).
+/// - That forces `ped_standard_*_secmo` shaders (T-shirts, sleeves, camo shorts, jackets, etc.) to
+///   render 100% from our rotated GPU skinning palette (`crSkeleton::m_Object`) instead of blending
+///   against upright CPU cloth vertices — completely eliminating the "vertical tent / rabbit ears"
+///   clothing artifact while leaving every NPC untouched and restoring cloth simulation cleanly
+///   once the player stands back up.
+const SECMO_FOREACH_CALL_RVA: u32 = 0x0518_B72E;
+const SECMO_FOREACH_TARGET_RVA: u32 = 0x0005_AEF0;
+const SECMO_SET_BLEND_WEIGHT_RVA: u32 = 0x04EA_4F30;
+
+const SECMO_ITEM_DATA_OFF: usize = 0x40;
+const SECMO_GARMENT_LIST_OFF: usize = 0x98;
+const SECMO_GARMENT_STRIDE: usize = 0x1D0;
+const SECMO_GARMENT_HANDLE_OFF: usize = 0x1C;
+const SECMO_GARMENT_SLOT_OFF: usize = 0x20;
+const SECMO_GARMENT_BBOX_MIN_OFF: usize = 0x30;
+const SECMO_GARMENT_BBOX_MAX_OFF: usize = 0x40;
+const SECMO_GARMENT_WEIGHT_BYTE_OFF: usize = 0x1B8;
+const SECMO_COMP_BBOX_MIN_OFF: usize = 0x190;
+const SECMO_COMP_BBOX_MAX_OFF: usize = 0x1A0;
+const SECMO_MAX_HANDLES: usize = 32;
+const SECMO_MAX_GARMENTS_PER_ITEM: usize = 256;
+
 const MAX_ACTIVE_BONES: usize = 4096;
 /// Pelvis-centered pivot height in RAGE9 object space (m).
 const ROLL_PIVOT_Z: f32 = 0.045;
@@ -40,11 +71,15 @@ const MODE_COMBAT_ROLL: u8 = 1;
 const MODE_SHOOTDODGE_POSE: u8 = 2;
 
 static ORIG_SKEL_UPDATE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SECMO_FOREACH: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SECMO_SET_WEIGHT: AtomicUsize = AtomicUsize::new(0);
 static INSTALL_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+static SECMO_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 static MODE: AtomicU8 = AtomicU8::new(MODE_INACTIVE);
 static TARGET_SKEL: AtomicUsize = AtomicUsize::new(0);
+static TARGET_PED: AtomicUsize = AtomicUsize::new(0);
 static AXIS_LOCAL_BITS: [AtomicU32; 3] = [
     AtomicU32::new(0),
     AtomicU32::new(0),
@@ -69,6 +104,9 @@ static CRAWL_SWAY_BITS: AtomicU32 = AtomicU32::new(0);
 /// Telemetry counters for diagnostics & headless live verification.
 static APPLIED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static PEAK_ANGLE_BITS: AtomicU32 = AtomicU32::new(0);
+static SECMO_ZEROED_GARMENTS: AtomicU64 = AtomicU64::new(0);
+static SECMO_MAX_ORIG_WEIGHT_BYTE: AtomicU8 = AtomicU8::new(0);
+static SECMO_NORMAL_PLAYER_CALLS: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // Pure `no_std` trig, quaternion & rigid-body pose math
@@ -293,6 +331,149 @@ pub unsafe fn apply_rigid_pose_to_buffer(
     unsafe { apply_rigid_pose_to_buffer_with_sway(buf, active, axis_local, sample, 0.0) }
 }
 
+/// Pure helper matching `SecMotion_GarmentCallback` (`0x02B9_C21B..0x02B9_C24F`) component-wise
+/// AABB accumulation (`vminps` / `vmaxps`).
+#[inline]
+pub fn merge_secmo_bbox(
+    comp_min: &mut [f32; 4],
+    comp_max: &mut [f32; 4],
+    g_min: [f32; 4],
+    g_max: [f32; 4],
+) {
+    for i in 0..4 {
+        if g_min[i] < comp_min[i] {
+            comp_min[i] = g_min[i];
+        }
+        if g_max[i] > comp_max[i] {
+            comp_max[i] = g_max[i];
+        }
+    }
+}
+
+/// Pure helper matching `SecMotion_GarmentCallback` (`0x02B9_C321..0x02B9_C366`) when marking a
+/// garment `handle` inactive (`active_flags[idx] = 0`) so `SecMotion_UpdateEntity` (`0x0518_B74B`)
+/// disables its GPU cloth slots via `SecMotion_SetEnabled(handle, false)`.
+pub fn record_inactive_secmo_handle(
+    handles: &mut [u32],
+    active_flags: &mut [u8],
+    count: &mut u32,
+    handle: u32,
+) {
+    let cap = handles.len().min(active_flags.len()).min(SECMO_MAX_HANDLES);
+    let n = (*count as usize).min(cap);
+    for i in 0..n {
+        if handles[i] == handle {
+            return;
+        }
+    }
+    if n < cap {
+        handles[n] = handle;
+        active_flags[n] = 0;
+        *count = (n + 1) as u32;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `SecMotion` (cloth simulation) suppression hook for the player ped
+// ---------------------------------------------------------------------------
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+extern "C" fn secmo_disable_garment_cb(capture: usize, item: usize) {
+    if !plausible(capture) || !plausible(item) {
+        return;
+    }
+    let set_weight_addr = ORIG_SECMO_SET_WEIGHT.load(Ordering::Acquire);
+    if set_weight_addr == 0 {
+        return;
+    }
+    // SAFETY: `ORIG_SECMO_SET_WEIGHT` is `game_base + 0x04EA_4F30` (`SecMotion_SetBlendWeight`).
+    let set_weight: extern "C" fn(u32, u32, f32) = unsafe { core::mem::transmute(set_weight_addr) };
+
+    unsafe {
+        let item_data = rd::<usize>(item + SECMO_ITEM_DATA_OFF);
+        if !plausible(item_data) {
+            return;
+        }
+        let list = item_data + SECMO_GARMENT_LIST_OFF;
+        let count_raw = rd::<i32>(list + 4);
+        if count_raw <= 0 {
+            return;
+        }
+        let count = (count_raw as usize).min(SECMO_MAX_GARMENTS_PER_ITEM);
+        let base = rd::<usize>(list + 8);
+        if !plausible(base) {
+            return;
+        }
+
+        let secmo_comp = rd::<usize>(capture);
+        let num_handles_ptr = rd::<usize>(capture + 0x18);
+        let handles_arr_ptr = rd::<usize>(capture + 0x20);
+        let active_flags_ptr = rd::<usize>(capture + 0x28);
+
+        for i in 0..count {
+            let g = base + i * SECMO_GARMENT_STRIDE;
+            if plausible(secmo_comp) {
+                let mut cmin = rd::<[f32; 4]>(secmo_comp + SECMO_COMP_BBOX_MIN_OFF);
+                let mut cmax = rd::<[f32; 4]>(secmo_comp + SECMO_COMP_BBOX_MAX_OFF);
+                let gmin = rd::<[f32; 4]>(g + SECMO_GARMENT_BBOX_MIN_OFF);
+                let gmax = rd::<[f32; 4]>(g + SECMO_GARMENT_BBOX_MAX_OFF);
+                merge_secmo_bbox(&mut cmin, &mut cmax, gmin, gmax);
+                wr(secmo_comp + SECMO_COMP_BBOX_MIN_OFF, cmin);
+                wr(secmo_comp + SECMO_COMP_BBOX_MAX_OFF, cmax);
+            }
+
+            let handle = rd::<u32>(g + SECMO_GARMENT_HANDLE_OFF);
+            let slot = rd::<u8>(g + SECMO_GARMENT_SLOT_OFF);
+            let orig_w = rd::<u8>(g + SECMO_GARMENT_WEIGHT_BYTE_OFF);
+
+            // Force cloth blend weight to 0.0f so `ped_standard_*_secmo` shaders render 100%
+            // from the rotated GPU skinning palette (`crSkeleton::m_Object`).
+            set_weight(handle, slot as u32, 0.0);
+            SECMO_ZEROED_GARMENTS.fetch_add(1, Ordering::Relaxed);
+            let _ = SECMO_MAX_ORIG_WEIGHT_BYTE.fetch_max(orig_w, Ordering::Relaxed);
+
+            if plausible(num_handles_ptr)
+                && plausible(handles_arr_ptr)
+                && plausible(active_flags_ptr)
+            {
+                let mut cur_n = rd::<u32>(num_handles_ptr);
+                let handles =
+                    core::slice::from_raw_parts_mut(handles_arr_ptr as *mut u32, SECMO_MAX_HANDLES);
+                let flags =
+                    core::slice::from_raw_parts_mut(active_flags_ptr as *mut u8, SECMO_MAX_HANDLES);
+                record_inactive_secmo_handle(handles, flags, &mut cur_n, handle);
+                wr(num_handles_ptr, cur_n);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+extern "C" fn secmo_foreach_hook(comp_ext: usize, mask: u8, fn_wrapper: usize) {
+    let orig_addr = ORIG_SECMO_FOREACH.load(Ordering::Acquire);
+    // SAFETY: `ORIG_SECMO_FOREACH` points to `game_base + 0x0005_AEF0` (`ForeachGarmentGroup`).
+    let orig: extern "C" fn(usize, u8, usize) = unsafe { core::mem::transmute(orig_addr) };
+
+    let target_ped = TARGET_PED.load(Ordering::Relaxed);
+    if target_ped != 0 && plausible(comp_ext) {
+        let ent = unsafe { rd::<usize>(comp_ext) };
+        if ent == target_ped {
+            if MODE.load(Ordering::Acquire) != MODE_INACTIVE && plausible(fn_wrapper) {
+                // Swap `fn_wrapper[1]` (stack-local to this invocation on this thread) so only the
+                // local player ped takes GTA VI's disabled-SecMotion path while rolling/diving/prone.
+                let orig_cb = unsafe { rd::<usize>(fn_wrapper + 8) };
+                unsafe { wr(fn_wrapper + 8, secmo_disable_garment_cb as *const () as usize) };
+                orig(comp_ext, mask, fn_wrapper);
+                unsafe { wr(fn_wrapper + 8, orig_cb) };
+                return;
+            }
+            SECMO_NORMAL_PLAYER_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    orig(comp_ext, mask, fn_wrapper);
+}
+
 // ---------------------------------------------------------------------------
 // 4-site call hook on `crSkeleton_UpdateObjects` (runs on AnimJob & IK threads)
 // ---------------------------------------------------------------------------
@@ -425,7 +606,7 @@ pub fn ensure_installed() -> bool {
             },
         ];
         // SAFETY: all 4 verified `CALL 0x04DA_5740` sites in `game_scarlett_master.exe` 1.0.2.1.
-        match unsafe { viper_rt::hooks::redirect_with_tail_jumps(base, size, &sites, &[]) } {
+        let skel_ok = match unsafe { viper_rt::hooks::redirect_with_tail_jumps(base, size, &sites, &[]) } {
             Ok(viper_rt::hooks::HookStatus::Installed) => {
                 INSTALLED.store(true, Ordering::Release);
                 viper::log!(
@@ -443,7 +624,40 @@ pub fn ensure_installed() -> bool {
                 viper::log!("dive-and-shoot roll_anim: 4-site hook skipped ({e})");
                 false
             }
+        };
+
+        // Install the player-scoped `SecMotion` cloth suppression hook at `0x0518_B72E` so
+        // dynamic garments (T-shirts, sleeves, camo shorts, jackets) follow the rotated skeleton
+        // rigidly during Combat Roll, Shootdodge Dive, and Prone Crawling.
+        if skel_ok {
+            ORIG_SECMO_FOREACH.store(base + SECMO_FOREACH_TARGET_RVA as usize, Ordering::Release);
+            ORIG_SECMO_SET_WEIGHT
+                .store(base + SECMO_SET_BLEND_WEIGHT_RVA as usize, Ordering::Release);
+            let secmo_rep = secmo_foreach_hook as extern "C" fn(usize, u8, usize)
+                as *const core::ffi::c_void;
+            let secmo_sites = [viper_rt::hooks::CallSite {
+                call_rva: SECMO_FOREACH_CALL_RVA,
+                original_rva: SECMO_FOREACH_TARGET_RVA,
+                replacement: secmo_rep,
+            }];
+            match unsafe { viper_rt::hooks::redirect_with_tail_jumps(base, size, &secmo_sites, &[]) } {
+                Ok(viper_rt::hooks::HookStatus::Installed) => {
+                    SECMO_INSTALLED.store(true, Ordering::Release);
+                    viper::log!(
+                        "dive-and-shoot roll_anim: installed SecMotion cloth-sync hook (0x0518B72E -> 0x0005AEF0)"
+                    );
+                }
+                Ok(viper_rt::hooks::HookStatus::AlreadyPatched) => {
+                    viper::log!(
+                        "dive-and-shoot roll_anim: SecMotion hook already patched; continuing"
+                    );
+                }
+                Err(e) => {
+                    viper::log!("dive-and-shoot roll_anim: SecMotion hook skipped ({e})");
+                }
+            }
         }
+        skel_ok
     }
 
     #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
@@ -490,7 +704,10 @@ pub fn start_combat_roll(me: &Ped<'_>, world_roll_dir: Vec3, duration_real_ms: u
     RATE_PER_MS_BITS.store(rate.to_bits(), Ordering::Relaxed);
     APPLIED_FRAMES.store(0, Ordering::Relaxed);
     PEAK_ANGLE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    SECMO_ZEROED_GARMENTS.store(0, Ordering::Relaxed);
+    SECMO_MAX_ORIG_WEIGHT_BYTE.store(0, Ordering::Relaxed);
     TARGET_SKEL.store(skel, Ordering::Relaxed);
+    TARGET_PED.store(me.address(), Ordering::Relaxed);
     MODE.store(MODE_COMBAT_ROLL, Ordering::Release);
     true
 }
@@ -504,6 +721,7 @@ pub fn sync_roll_progress(me: &Ped<'_>, progress: f32, time_scale: f32, total_ga
     if plausible(skel) {
         TARGET_SKEL.store(skel, Ordering::Relaxed);
     }
+    TARGET_PED.store(me.address(), Ordering::Relaxed);
     let clamped = if progress.is_finite() {
         progress.clamp(0.0, 1.0)
     } else {
@@ -550,7 +768,10 @@ pub fn start_shootdodge_pose(
     CRAWL_SWAY_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     APPLIED_FRAMES.store(0, Ordering::Relaxed);
     PEAK_ANGLE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    SECMO_ZEROED_GARMENTS.store(0, Ordering::Relaxed);
+    SECMO_MAX_ORIG_WEIGHT_BYTE.store(0, Ordering::Relaxed);
     TARGET_SKEL.store(skel, Ordering::Relaxed);
+    TARGET_PED.store(me.address(), Ordering::Relaxed);
     MODE.store(MODE_SHOOTDODGE_POSE, Ordering::Release);
     true
 }
@@ -569,6 +790,7 @@ pub fn transition_shootdodge_pose(
     if plausible(skel) {
         TARGET_SKEL.store(skel, Ordering::Relaxed);
     }
+    TARGET_PED.store(me.address(), Ordering::Relaxed);
     let now = now_real_ms();
     let prev_start_ang = f32::from_bits(POSE_START_ANGLE_BITS.load(Ordering::Relaxed));
     let prev_target_ang = f32::from_bits(POSE_TARGET_ANGLE_BITS.load(Ordering::Relaxed));
@@ -602,6 +824,17 @@ pub fn refresh_target_skeleton(me: &Ped<'_>) {
     if plausible(skel) {
         TARGET_SKEL.store(skel, Ordering::Relaxed);
     }
+    TARGET_PED.store(me.address(), Ordering::Relaxed);
+}
+
+/// Returns `(secmo_hook_installed, zeroed_garment_calls, max_orig_weight_byte, normal_player_calls)`.
+pub fn secmo_stats() -> (bool, u64, u8, u64) {
+    (
+        SECMO_INSTALLED.load(Ordering::Relaxed),
+        SECMO_ZEROED_GARMENTS.load(Ordering::Relaxed),
+        SECMO_MAX_ORIG_WEIGHT_BYTE.load(Ordering::Relaxed),
+        SECMO_NORMAL_PLAYER_CALLS.load(Ordering::Relaxed),
+    )
 }
 
 /// Sets subtle rigid-body crawl sway (`±0.045 rad` max) while crawling prone on the ground.
@@ -615,6 +848,9 @@ pub fn set_crawl_sway(sway_rad: f32) {
 }
 
 /// Immediately disarms the rigid-body pose hook and returns `(applied_frames, peak_deg)`.
+///
+/// Leaves `TARGET_PED` intact so normal upright `SecMotion` frames continue incrementing
+/// restoration telemetry while `MODE == MODE_INACTIVE` passes straight through to vanilla cloth.
 pub fn clear_with_stats() -> (u64, f32) {
     MODE.store(MODE_INACTIVE, Ordering::Release);
     TARGET_SKEL.store(0, Ordering::Relaxed);

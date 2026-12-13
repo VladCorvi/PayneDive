@@ -2866,14 +2866,19 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             if let (Some(from), Ok(to)) = (st.dive_start_pos.take(), me.position()) {
                 let d = to - from;
                 let max_dz = flight.map_or(0.0, |f| f.max_dz);
+                let (secmo_ok, secmo_zeroed, secmo_orig_w, secmo_norm) = roll_anim::secmo_stats();
                 viper::log!(
-                    "dive-and-shoot v{MOD_VERSION}: {} ended (engine={}, pose_frames={}, peak_deg={:.1}, prone_ms={}, crawl={:.2}m), moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={} [air={} ground={} cw={} fb={} att={}], max_rt={:.2}, dis_atk={:.2}, fire_src={}, wep={:#x})",
+                    "dive-and-shoot v{MOD_VERSION}: {} ended (engine={}, pose_frames={}, peak_deg={:.1}, prone_ms={}, crawl={:.2}m, secmo={}[zeroed={} orig_w={} norm={}]), moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={} [air={} ground={} cw={} fb={} att={}], max_rt={:.2}, dis_atk={:.2}, fire_src={}, wep={:#x})",
                     st.sm.style.label(),
                     st.last_engine,
                     st.last_roll_stats.0,
                     st.last_roll_stats.1,
                     st.sm.prone_hold_ms(),
                     st.dive_crawl_m,
+                    if secmo_ok { "on" } else { "off" },
+                    secmo_zeroed,
+                    secmo_orig_w,
+                    secmo_norm,
                     Vec3::new(d.x, d.y, 0.0).distance(Vec3::ZERO),
                     max_dz,
                     d.z,
@@ -4039,5 +4044,47 @@ mod tests {
         assert!((h100.trans[0] - rest[1].trans[0]).abs() < 1e-4);
         assert!((h100.trans[1] - rest[1].trans[1]).abs() < 1e-4);
         assert!((h100.trans[2] - rest[1].trans[2]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn secmo_bbox_merge_and_inactive_handle_dedup() {
+        let mut cmin = [1e6f32; 4];
+        let mut cmax = [-1e6f32; 4];
+        roll_anim::merge_secmo_bbox(
+            &mut cmin,
+            &mut cmax,
+            [-0.4, -0.3, 0.1, 0.0],
+            [0.4, 0.3, 1.4, 0.0],
+        );
+        roll_anim::merge_secmo_bbox(
+            &mut cmin,
+            &mut cmax,
+            [-0.6, -0.2, 0.5, 0.0],
+            [0.2, 0.5, 1.6, 0.0],
+        );
+        assert_eq!(cmin, [-0.6, -0.3, 0.1, 0.0]);
+        assert_eq!(cmax, [0.4, 0.5, 1.6, 0.0]);
+
+        let mut handles = [0u32; 32];
+        let mut flags = [1u8; 32];
+        let mut count = 0u32;
+        roll_anim::record_inactive_secmo_handle(&mut handles, &mut flags, &mut count, 0x101);
+        roll_anim::record_inactive_secmo_handle(&mut handles, &mut flags, &mut count, 0x202);
+        // Duplicate handle must not increment count or flip active flag.
+        roll_anim::record_inactive_secmo_handle(&mut handles, &mut flags, &mut count, 0x101);
+        assert_eq!(count, 2);
+        assert_eq!(handles[0], 0x101);
+        assert_eq!(handles[1], 0x202);
+        assert_eq!(flags[0], 0);
+        assert_eq!(flags[1], 0);
+
+        // Must safely cap at 32 entries without panicking.
+        for h in 1000u32..1050u32 {
+            roll_anim::record_inactive_secmo_handle(&mut handles, &mut flags, &mut count, h);
+        }
+        assert_eq!(count, 32);
+        for f in flags {
+            assert_eq!(f, 0);
+        }
     }
 }
