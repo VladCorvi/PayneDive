@@ -30,3 +30,7 @@ GPL-3.0-or-later. See `LICENSE`.
 ## Troubleshooting
 
 The mod logs to `mods/viper-dive-and-shoot.log`. For a closer look at which game controls a button drives, put `probe_controls = true` under `[mod]` in the mod's toml: it logs every change of the held controls (off by default).
+
+## Credits
+
+- **jordan23** (`@jordan230747`, [Discord](https://discord.com/users/1187572662147485697)) — original Dive & Shoot request & playtesting
