@@ -10,22 +10,22 @@
 //!   - Triggers only on foot (not in a vehicle, not swimming, not falling from high altitude,
 //!     not dead/downed).
 //!   - Computes horizontal dive direction from live movement input relative to camera yaw
-//!     (forward, left, right, or backward Max Payne back-dive). The dive is the game's own jump
-//!     (`Ped_RequestJumpEx`, which also works while aiming), carried along that direction by
-//!     velocity while airborne (`Normal` / `Long` / `Short` power presets). Nothing sets the
-//!     position or writes a pose, so the game animates the whole move.
+//!     (forward, left, right, or backward Max Payne back-dive).
+//!   - Launches the ped through GTA VI's native Euphoria dive-fall (`FallOver` + timed `TASK_GET_UP`
+//!     recovery) with a low-arc horizontal velocity burst and directional pitch angular velocity
+//!     (`Normal` / `Long` / `Short` power presets). Nothing sets the position or writes skeleton
+//!     bones, so there is no teleporting, no pose flickering, and no vertical high-jump.
 //! - **Shoot While Diving & Rolling**:
-//!   - Keeps your equipped firearm active throughout the airborne dive and landing combat roll,
-//!     allowing continuous aimed shooting toward the gameplay camera reticle (respecting weapon
-//!     cadence and ammo) via GTA VI's verified `SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY`
-//!     native whenever native shooting is suppressed mid-dive.
+//!   - Keeps your equipped firearm active throughout the dive and recovery, allowing continuous
+//!     aimed shooting toward the gameplay camera reticle (respecting weapon cadence and ammo) via
+//!     GTA VI's verified `SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY` native whenever native
+//!     shooting is suppressed mid-dive.
 //! - **Optional Bullet Time & Dodge I-Frames**:
-//!   - Configurable Dive Slow-Mo (`50%` / `35%` / `Off`, default `50%`) that smoothly ramps back
-//!     and ALWAYS restores `1.0` time scale on recovery, death, vehicle entry, water entry,
-//!     disable, or mod unload (`on_unload`).
-//!   - Brief `0.35s` grazing protection / anti-ragdoll (`Dodge I-Frames`, default On) so oncoming
-//!     cars or bullets don't immediately cancel the dive mid-air, restoring pre-dive ped state
-//!     afterward.
+//!   - Configurable Dive Slow-Mo (`50%` / `35%` / `Off`, default `50%`) with game-time scaled dive
+//!     arcs that smoothly ramp back and ALWAYS restore `1.0` time scale on recovery, death, vehicle
+//!     entry, water entry, disable, or mod unload (`on_unload`).
+//!   - Brief `0.35s` grazing protection (`Dodge I-Frames`, default On) plus fall-damage protection
+//!     throughout the dive, restoring pre-dive ped state cleanly afterward.
 
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(test, allow(dead_code))]
@@ -62,7 +62,7 @@ mod probe;
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.9";
+const MOD_VERSION: &str = "0.1.10";
 
 /// Default hotkey seeded into `mods/viper_dive_and_shoot.toml` under `[keys]`.
 /// Default dive hotkey: a plain key (see `hotkeys`). Was Alt+V before 0.1.2.
@@ -71,6 +71,9 @@ const DEFAULT_KEY_DIVE_SHOOT: &str = "1";
 // Verified GTA VI 1.0.2.1 native hashes (resolved dynamically at runtime via `index_running_game`).
 const HASH_SHOOT_IGNORE_ENTITY: u64 = 0xF485_D074_1C58_8BD1;
 const HASH_SHOOT_BASIC: u64 = 0x389F_90D3_7989_AB34;
+/// `Native_TaskType86_FallOver_ED06E9B6`: enters GTA VI's native Euphoria dive-fall task
+/// (`Task86` -> `Task439` / `TASK_RAGDOLL`) with automatic `TASK_GET_UP` recovery.
+const HASH_TASK_FALL_OVER: u64 = 0xED06_E9B6_F696_C4FC;
 
 // Verified GTA VI 1.0.2.1 frontend audio hashes for subtle dive cue.
 const MENU_SOUNDS: u32 = 0xC39B_8368;
@@ -91,15 +94,19 @@ const AIM_GRACE_MS: u64 = 300;
 /// Analog trigger travel (0-255) that counts as aiming on a raw controller read.
 const RAW_TRIGGER_AIM: u8 = 40;
 
-// Timing constants (real-time milliseconds).
-const LAUNCH_DURATION_MS: u64 = 80;
-const SHOOTDODGE_AIRBORNE_END_MS: u64 = 680;
-const SHOOTDODGE_TOTAL_MS: u64 = 1_100;
-const ROLL_AIRBORNE_END_MS: u64 = 360;
-const ROLL_TOTAL_MS: u64 = 720;
+// Timing constants (game-time milliseconds during active dive; cooldown is real-time ms).
+const LAUNCH_DURATION_MS: u64 = 120;
+const SHOOTDODGE_AIRBORNE_END_MS: u64 = 580;
+const SHOOTDODGE_TOTAL_MS: u64 = 960;
+const ROLL_AIRBORNE_END_MS: u64 = 320;
+const ROLL_TOTAL_MS: u64 = 640;
 const SLOWMO_RAMP_OUT_MS: u64 = 220;
 const IFRAME_DURATION_MS: u64 = 350;
 const COOLDOWN_DURATION_MS: u64 = 450;
+/// Hard real-time safety cap (ms) so slow-mo and ped overrides always restore even after stalls.
+const MAX_REAL_DIVE_MS: u64 = 4_000;
+/// Maximum real-time delta per tick (ms) accumulated into game-scaled dive time.
+const MAX_TICK_DT_MS: u64 = 250;
 
 /// Tick cadence (ms) for fast input detection, skeleton posing, and dive shooting.
 const TICK_INTERVAL_MS: u64 = 16;
@@ -240,6 +247,25 @@ enum DivePower {
     Short,
 }
 
+/// Calibrated low-arc horizontal dive parameters for a `(DivePower, DiveStyle)` pair.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DivePhysics {
+    /// Horizontal dive speed (m/s).
+    h_speed: f32,
+    /// Subtle upward clearance speed at launch (m/s) — low enough that peak lift stays <= 0.25 m
+    /// so the move is a true horizontal dive rather than a vertical jump.
+    up_speed: f32,
+    /// Angular velocity (rad/s) pitching the upper body head/shoulder-first into the dive direction.
+    pitch_rate: f32,
+    /// Game-time window (ms) to apply initial launch velocity and pitch torque.
+    pitch_game_ms: u64,
+    /// Game-time window (ms) to sustain horizontal flight momentum (stops early on wall hit).
+    sustain_game_ms: u64,
+    /// Euphoria ragdoll timer `(min_ms, max_ms)` in game time before `TASK_GET_UP` recovery starts.
+    ragdoll_min_ms: i32,
+    ragdoll_max_ms: i32,
+}
+
 impl DivePower {
     fn from_u64(v: u64) -> Self {
         match v {
@@ -273,19 +299,78 @@ impl DivePower {
         }
     }
 
-    /// Returns `(horizontal_speed_mps, upward_speed_mps)` for the given `DiveStyle`.
-    fn launch_speeds(self, style: DiveStyle) -> (f32, f32) {
-        let (base_h, base_z) = match style {
-            DiveStyle::ShootdodgeDive => (6.0, 3.4),
-            DiveStyle::CombatRoll => (5.0, 1.4),
-        };
-        let mult = match self {
-            Self::Normal => 1.0,
-            Self::Long => 1.32,
-            Self::Short => 0.72,
-        };
-        (base_h * mult, base_z * (0.85 + 0.15 * mult))
+    /// Returns calibrated horizontal dive physics for the given `DiveStyle`.
+    fn physics(self, style: DiveStyle) -> DivePhysics {
+        match (style, self) {
+            (DiveStyle::ShootdodgeDive, Self::Normal) => DivePhysics {
+                h_speed: 6.4,
+                up_speed: 1.75,
+                pitch_rate: 5.2,
+                pitch_game_ms: 110,
+                sustain_game_ms: 220,
+                ragdoll_min_ms: 380,
+                ragdoll_max_ms: 540,
+            },
+            (DiveStyle::ShootdodgeDive, Self::Long) => DivePhysics {
+                h_speed: 7.8,
+                up_speed: 1.95,
+                pitch_rate: 5.4,
+                pitch_game_ms: 120,
+                sustain_game_ms: 260,
+                ragdoll_min_ms: 440,
+                ragdoll_max_ms: 620,
+            },
+            (DiveStyle::ShootdodgeDive, Self::Short) => DivePhysics {
+                h_speed: 5.0,
+                up_speed: 1.40,
+                pitch_rate: 4.8,
+                pitch_game_ms: 95,
+                sustain_game_ms: 170,
+                ragdoll_min_ms: 300,
+                ragdoll_max_ms: 440,
+            },
+            (DiveStyle::CombatRoll, Self::Normal) => DivePhysics {
+                h_speed: 5.6,
+                up_speed: 0.95,
+                pitch_rate: 6.5,
+                pitch_game_ms: 95,
+                sustain_game_ms: 155,
+                ragdoll_min_ms: 210,
+                ragdoll_max_ms: 320,
+            },
+            (DiveStyle::CombatRoll, Self::Long) => DivePhysics {
+                h_speed: 6.8,
+                up_speed: 1.10,
+                pitch_rate: 6.8,
+                pitch_game_ms: 105,
+                sustain_game_ms: 190,
+                ragdoll_min_ms: 250,
+                ragdoll_max_ms: 370,
+            },
+            (DiveStyle::CombatRoll, Self::Short) => DivePhysics {
+                h_speed: 4.5,
+                up_speed: 0.85,
+                pitch_rate: 6.0,
+                pitch_game_ms: 85,
+                sustain_game_ms: 130,
+                ragdoll_min_ms: 170,
+                ragdoll_max_ms: 260,
+            },
+        }
     }
+}
+
+/// Computes world-space angular velocity (rad/s) that pitches the ped's upper body
+/// head/shoulder-first into the horizontal dive direction `dir`.
+///
+/// Right-hand rule: for `r = (0, 0, +1)` (torso above pelvis), `w × r = (w.y, -w.x, 0)`.
+/// Setting `w = (-dir.y * rate, dir.x * rate, 0)` gives `w × (0, 0, 1) = (dir.x, dir.y, 0) * rate`,
+/// pitching the body into forward, sideways, and backward dives alike.
+fn compute_dive_angular_velocity(dir: Vec3, pitch_rate: f32) -> [f32; 3] {
+    if !dir.x.is_finite() || !dir.y.is_finite() || !pitch_rate.is_finite() {
+        return [0.0, 0.0, 0.0];
+    }
+    [-dir.y * pitch_rate, dir.x * pitch_rate, 0.0]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,6 +510,9 @@ impl TickActions {
 struct DiveStateMachine {
     phase: DivePhase,
     started_ms: u64,
+    last_tick_ms: u64,
+    game_elapsed_ms: f32,
+    current_time_scale: f32,
     cooldown_until_ms: u64,
     launch_applied: bool,
     dir: Vec3,
@@ -440,6 +528,9 @@ impl Default for DiveStateMachine {
         Self {
             phase: DivePhase::Idle,
             started_ms: 0,
+            last_tick_ms: 0,
+            game_elapsed_ms: 0.0,
+            current_time_scale: 1.0,
             cooldown_until_ms: 0,
             launch_applied: false,
             dir: Vec3::new(0.0, 1.0, 0.0),
@@ -459,6 +550,10 @@ impl DiveStateMachine {
 
     fn is_active(&self) -> bool {
         self.phase.is_active()
+    }
+
+    fn game_elapsed_ms(&self) -> u64 {
+        self.game_elapsed_ms.max(0.0) as u64
     }
 
     fn cooldown_remaining_ms(&self, now_ms: u64) -> u64 {
@@ -490,6 +585,9 @@ impl DiveStateMachine {
         }
         self.phase = DivePhase::Launching;
         self.started_ms = now_ms;
+        self.last_tick_ms = now_ms;
+        self.game_elapsed_ms = 0.0;
+        self.current_time_scale = cfg.slow_mo.scale().unwrap_or(1.0);
         self.launch_applied = false;
         self.dir = dir;
         self.dir_kind = dir_kind;
@@ -501,6 +599,10 @@ impl DiveStateMachine {
     }
 
     /// Advances the state machine to `now_ms` and returns the actions for this tick.
+    ///
+    /// Active dive phases progress in game-scaled time (`dt_real * time_scale`) so Bullet Time
+    /// stretches the dive smoothly without cutting the physical arc short, bounded by
+    /// `MAX_REAL_DIVE_MS` so slow-mo and overrides always restore.
     fn tick(&mut self, now_ms: u64) -> TickActions {
         match self.phase {
             DivePhase::Idle => TickActions::idle(),
@@ -516,12 +618,17 @@ impl DiveStateMachine {
                 }
             }
             DivePhase::Launching | DivePhase::Airborne | DivePhase::LandingRoll => {
-                let elapsed = now_ms.saturating_sub(self.started_ms);
+                let real_elapsed = now_ms.saturating_sub(self.started_ms);
+                let dt_real = now_ms.saturating_sub(self.last_tick_ms).min(MAX_TICK_DT_MS);
+                self.last_tick_ms = now_ms;
+                self.game_elapsed_ms += dt_real as f32 * self.current_time_scale;
+                let elapsed = self.game_elapsed_ms as u64;
                 let air_end = self.style.airborne_end_ms();
                 let total = self.style.total_duration_ms();
 
-                if elapsed >= total {
+                if elapsed >= total || real_elapsed >= MAX_REAL_DIVE_MS {
                     self.phase = DivePhase::Cooldown;
+                    self.current_time_scale = 1.0;
                     self.cooldown_until_ms = now_ms.saturating_add(COOLDOWN_DURATION_MS);
                     return TickActions {
                         phase: DivePhase::Cooldown,
@@ -549,6 +656,7 @@ impl DiveStateMachine {
                         target
                     }
                 });
+                self.current_time_scale = desired_time_scale.unwrap_or(1.0);
 
                 if elapsed < LAUNCH_DURATION_MS {
                     self.phase = DivePhase::Launching;
@@ -571,7 +679,6 @@ impl DiveStateMachine {
                     let span = (air_end - LAUNCH_DURATION_MS).max(1);
                     let phase_progress =
                         ((elapsed - LAUNCH_DURATION_MS) as f32 / span as f32).clamp(0.0, 1.0);
-                    // Gentle horizontal momentum sustain during first 65% of airborne arc.
                     let sustain = if phase_progress < 0.65 {
                         1.0 - (phase_progress / 0.65)
                     } else {
@@ -612,6 +719,7 @@ impl DiveStateMachine {
     /// and signals full restoration of time scale and dodge i-frames.
     fn abort(&mut self, now_ms: u64, enter_cooldown: bool) -> TickActions {
         let was_active = self.is_active();
+        self.current_time_scale = 1.0;
         if enter_cooldown && was_active {
             self.phase = DivePhase::Cooldown;
             self.cooldown_until_ms = now_ms.saturating_add(COOLDOWN_DURATION_MS);
@@ -719,13 +827,14 @@ fn ensure_launcher_keybindings_seeded() {
 }
 
 // ---------------------------------------------------------------------------
-// Verified GTA VI 1.0.2.1 bullet shooting native wrapper
+// Verified GTA VI 1.0.2.1 native wrappers (shooting + Euphoria FallOver dive)
 // ---------------------------------------------------------------------------
 
 struct Natives {
     resolved: bool,
     shoot_ignore: Option<usize>,
     shoot_basic: Option<usize>,
+    fall_over: Option<usize>,
 }
 
 impl Natives {
@@ -734,6 +843,7 @@ impl Natives {
             resolved: false,
             shoot_ignore: None,
             shoot_basic: None,
+            fall_over: None,
         }
     }
 
@@ -751,11 +861,25 @@ impl Natives {
         };
         self.shoot_ignore = find(HASH_SHOOT_IGNORE_ENTITY);
         self.shoot_basic = find(HASH_SHOOT_BASIC);
+        self.fall_over = find(HASH_TASK_FALL_OVER);
         viper::log!(
-            "dive-and-shoot v{MOD_VERSION}: resolved shoot_ignore={} shoot_basic={}",
+            "dive-and-shoot v{MOD_VERSION}: resolved shoot_ignore={} shoot_basic={} fall_over={}",
             self.shoot_ignore.is_some(),
-            self.shoot_basic.is_some()
+            self.shoot_basic.is_some(),
+            self.fall_over.is_some()
         );
+    }
+
+    fn trigger_fall_over(&mut self, owner: Handle) -> bool {
+        self.ensure();
+        let Some(handler) = self.fall_over else {
+            return false;
+        };
+        let mut a = Args::new();
+        a.handle(owner);
+        // SAFETY: handler resolved by verified GTA VI 1.0.2.1 hash `Native_TaskType86_FallOver_ED06E9B6`.
+        unsafe { raw::invoke(handler, &a, 0) };
+        true
     }
 
     fn shoot_bullet(
@@ -869,6 +993,7 @@ struct SavedOverrides {
     bullet_mult: f32,
     vehicle_mult: f32,
     fall_mult: f32,
+    grazing_active: bool,
 }
 
 struct ModState {
@@ -984,19 +1109,29 @@ fn aim_recent(aim_now: bool, last_seen_ms: u64, now_ms: u64) -> bool {
     aim_now || (last_seen_ms != 0 && now_ms.saturating_sub(last_seen_ms) <= AIM_GRACE_MS)
 }
 
-fn apply_iframes(me: &Ped<'_>, st: &mut ModState, active: bool) {
-    if active {
-        if st.saved_overrides.is_none() {
-            st.saved_overrides = Some(SavedOverrides {
+fn apply_dive_overrides(me: &Ped<'_>, st: &mut ModState, dive_active: bool, iframes_active: bool) {
+    if dive_active {
+        let saved = st.saved_overrides.get_or_insert_with(|| {
+            let s = SavedOverrides {
                 can_ragdoll: me.can_ragdoll().unwrap_or(true),
                 bullet_mult: me.damage_multiplier(DamageType::BULLET).unwrap_or(1.0),
                 vehicle_mult: me.damage_multiplier(DamageType::VEHICLE).unwrap_or(1.0),
                 fall_mult: me.damage_multiplier(DamageType::FALL).unwrap_or(1.0),
-            });
-            let _ = me.set_can_ragdoll(false);
+                grazing_active: false,
+            };
+            // Euphoria dive requires ragdoll enabled; fall proof prevents dive-landing damage.
+            let _ = me.set_can_ragdoll(true);
+            let _ = me.set_proof(DamageType::FALL, true);
+            s
+        });
+        if iframes_active && !saved.grazing_active {
             let _ = me.set_proof(DamageType::BULLET, true);
             let _ = me.set_proof(DamageType::VEHICLE, true);
-            let _ = me.set_proof(DamageType::FALL, true);
+            saved.grazing_active = true;
+        } else if !iframes_active && saved.grazing_active {
+            let _ = me.set_damage_multiplier(DamageType::BULLET, saved.bullet_mult);
+            let _ = me.set_damage_multiplier(DamageType::VEHICLE, saved.vehicle_mult);
+            saved.grazing_active = false;
         }
     } else if let Some(saved) = st.saved_overrides.take() {
         let _ = me.set_can_ragdoll(saved.can_ragdoll);
@@ -1012,7 +1147,18 @@ fn restore_all_overrides(g: &Game<'_>, st: &mut ModState) {
         st.slow_mo_applied = false;
     }
     if let Ok(me) = g.player() {
-        apply_iframes(&me, st, false);
+        apply_dive_overrides(&me, st, false, false);
+        if let Some(saved_wep) = st.active_weapon {
+            if me.weapon_in_hand().ok().flatten().is_none()
+                && me.has_weapon(saved_wep).unwrap_or(false)
+            {
+                let _ = me.select_weapon(saved_wep);
+            }
+        }
+        // If Euphoria landing settled into GTA VI's native prone posture, smoothly stand back up.
+        if read_posture_mode(&me) == Some(2) {
+            let _ = set_posture_mode(&me, 0, 0);
+        }
     } else {
         st.saved_overrides = None;
     }
@@ -1074,7 +1220,7 @@ const WHY_DISABLED: &str = "mod disabled in its menu";
 const WHY_INELIGIBLE: &str = "not on solid ground on foot (vehicle, water, falling or dead)";
 const WHY_BUSY: &str = "a dive is running or cooling down";
 const WHY_NO_PLAYER: &str = "no player ped";
-const WHY_NO_JUMP: &str = "the game's jump request was not found in this game version";
+const WHY_NO_DIVE: &str = "the game's dive task native was not found in this game version";
 
 /// Starts a dive; `Err` says why not.
 fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Result<(), &'static str> {
@@ -1096,14 +1242,34 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
 
     let weapon_in_hand = me.weapon_in_hand().ok().flatten();
     let last_fired = me.last_fired_ms().unwrap_or(0);
+    let owner = me.entity().handle().map_err(|_| WHY_NO_PLAYER)?;
+    let phys = cfg.power.physics(cfg.style);
 
     if !state.borrow_mut().sm.can_start(now_ms) {
         return Err(WHY_BUSY);
     }
-    // The dive is the game's own jump, carried along the dive direction.
-    if !request_game_jump(&me) {
-        return Err(WHY_NO_JUMP);
+
+    // Prepare ragdoll & fall-proof BEFORE invoking `FallOver` so the Euphoria dive triggers
+    // immediately with zero damage and zero standing-jump wind-up.
+    {
+        let mut st = state.borrow_mut();
+        apply_dive_overrides(&me, &mut st, true, cfg.dodge_iframes);
+        let _ = me.entity().activate_physics();
+        if !st.natives.trigger_fall_over(owner) {
+            apply_dive_overrides(&me, &mut st, false, false);
+            return Err(WHY_NO_DIVE);
+        }
     }
+
+    // Schedule clean automatic recovery via `TASK_GET_UP` and apply immediate horizontal dive velocity
+    // + head/shoulder-first directional pitch torque on the launch frame.
+    let _ = set_ragdoll_timer(&me, phys.ragdoll_min_ms, phys.ragdoll_max_ms);
+    let _ = me.set_velocity(Vec3::new(
+        dir.x * phys.h_speed,
+        dir.y * phys.h_speed,
+        phys.up_speed,
+    ));
+    let _ = set_angular_velocity(&me, compute_dive_angular_velocity(dir, phys.pitch_rate));
 
     let actions = {
         let mut st = state.borrow_mut();
@@ -1114,7 +1280,10 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
                 st.last_custom_shot_ms = 0;
                 act
             }
-            Err(_) => return Err(WHY_BUSY),
+            Err(_) => {
+                apply_dive_overrides(&me, &mut st, false, false);
+                return Err(WHY_BUSY);
+            }
         }
     };
 
@@ -1123,7 +1292,11 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
 
     let mut st = state.borrow_mut();
     st.dive_start_pos = me.position().ok();
-    st.flight = Some(Flight { started_ms: now_ms, airborne: false, landed: false });
+    st.flight = Some(Flight {
+        airborne: false,
+        sustain_done: false,
+        max_dz: 0.0,
+    });
     apply_tick_actions(g, &me, &mut st, actions, now_ms);
     viper::log!(
         "dive-and-shoot v{MOD_VERSION}: started {} ({}) slow_mo={} power={}",
@@ -1200,12 +1373,12 @@ fn try_dive_shoot(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
         .map(|h| h.position)
         .unwrap_or(cam.position + cam_fwd * 150.0);
 
-    let muzzle = if let Some(hand_pos) = right_hand_world_pos(me) {
-        hand_pos + cam_fwd * 0.35
-    } else if let Ok(ped_pos) = me.position() {
-        ped_pos + Vec3::new(0.0, 0.0, 0.75) + cam_fwd * 0.55
-    } else {
-        return;
+    let ped_pos = me.position().ok();
+    let muzzle = match (right_hand_world_pos(me), ped_pos) {
+        (Some(hand_pos), Some(p)) if hand_pos.distance(p) <= 2.5 => hand_pos + cam_fwd * 0.35,
+        (Some(hand_pos), None) => hand_pos + cam_fwd * 0.35,
+        (_, Some(p)) => p + Vec3::new(0.0, 0.0, 0.45) + cam_fwd * 0.55,
+        (None, None) => return,
     };
 
     let Ok(owner) = me.entity().handle() else {
@@ -1232,8 +1405,8 @@ fn apply_tick_actions(
         return;
     }
 
-    // Apply or clear dodge i-frames.
-    apply_iframes(me, st, act.iframes_active);
+    // Keep ragdoll enabled & fall-proof active throughout the dive; apply grazing i-frames during launch.
+    apply_dive_overrides(me, st, act.phase.is_active(), act.iframes_active);
 
     // Apply slow-mo if requested; restore if not.
     if let Some(scale) = act.desired_time_scale {
@@ -1245,9 +1418,10 @@ fn apply_tick_actions(
         st.slow_mo_applied = false;
     }
 
-    // Carry the game's own jump along the dive direction (velocity only, never a position).
+    // Carry the Euphoria dive along the horizontal direction (velocity + pitch torque only;
+    // never sets position or overwrites skeleton bones).
     if act.phase.is_active() {
-        fly_step(me, st, now_ms);
+        fly_step(me, st);
     }
 
     // Shoot while diving & rolling.
@@ -1256,98 +1430,245 @@ fn apply_tick_actions(
     }
 }
 
-/// The game's jump request `Ped_RequestJumpEx(ped, &flags, target, target word)` (game
-/// 0x142FE8830). With no target the game computes one from the ped, and the word 0x200 keeps the
-/// standing-jump clip. Measured 2026-12-12 on the headless game: it starts the real jump task
-/// (type 437, in the motion tree) even while the player aims a gun; the gun task yields during
-/// the hop and comes back on landing. The game ignores velocity set on a ped on the ground, but
-/// keeps velocity set during the jump: that is what moves the dive.
-const REQUEST_JUMP_EX_RVA: u32 = 0x02FE_8830;
-const REQUEST_JUMP_EX_SIG: [u8; 14] = [0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xF8, 0x01, 0x00, 0x00, 0x48, 0x89, 0xD3];
+// ---------------------------------------------------------------------------
+// Verified GTA VI 1.0.2.1 Euphoria dive / physics / posture helpers
+// ---------------------------------------------------------------------------
+
+/// `CPed` entity ID offset (`ecs_id = *(ped + 0x9C)`).
+#[cfg(not(test))]
+const ENT_ID_OFFSET: usize = 0x9C;
+
+/// `Ped_StartRagdollTimer(ecs_id, min_ms, max_ms, flag)` (game `0x1458FFF20`): sets the game-time
+/// ragdoll timer so Euphoria smoothly transitions into `TASK_GET_UP` after the dive arc.
+#[cfg(not(test))]
+const PED_START_RAGDOLL_TIMER_RVA: u32 = 0x058F_FF20;
+#[cfg(not(test))]
+const PED_START_RAGDOLL_TIMER_SIG: [u8; 12] = [
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x44, 0x89, 0xCB, 0x44, 0x89,
+];
+
+/// `PhysicsComp* (u32 entity_id)` (`0x1450BB780`) and `PhysComp_SetAngularVelocity(phys, *const [f32; 4])`
+/// (`0x1416FF9F0`): imparts world-space pitch angular velocity (rad/s) into the dive direction.
+#[cfg(not(test))]
+const PHYS_COMPONENT_RVA: u32 = 0x050B_B780;
+#[cfg(not(test))]
+const PHYS_COMPONENT_SIG: [u8; 24] = [
+    0xB8, 0x11, 0x05, 0x00, 0x00, 0x48, 0x8D, 0x15, 0x24, 0x3C, 0xB0, 0x05, 0xC4, 0xE2, 0x78,
+    0xF7, 0xC1, 0x4C, 0x69, 0xC0, 0x38, 0x02, 0x00, 0x00,
+];
+#[cfg(not(test))]
+const PHYS_SET_ANGVEL_RVA: u32 = 0x016F_F9F0;
+#[cfg(not(test))]
+const PHYS_SET_ANGVEL_SIG: [u8; 24] = [
+    0x56, 0x57, 0x48, 0x83, 0xEC, 0x48, 0x48, 0x8B, 0x41, 0x08, 0x48, 0x89, 0xCE, 0x48, 0x89,
+    0xD7, 0x48, 0x83, 0xE0, 0xF0, 0x48, 0x8B, 0x48, 0x38,
+];
+
+/// `GetPedPostureComponent_ById` (`0x144D9F7C0`) and `PedPosture_SetMode` (`0x140A00F00`):
+/// reads current posture (`0` stand, `1` crouch, `2` prone) and smoothly returns to standing if
+/// a dive landing settled into prone.
+#[cfg(not(test))]
+const GET_POSTURE_RVA: u32 = 0x04D9_F7C0;
+#[cfg(not(test))]
+const GET_POSTURE_SIG: [u8; 16] = [
+    0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3A, 0x81,
+    0xE1,
+];
+#[cfg(not(test))]
+const SET_POSTURE_MODE_RVA: u32 = 0x00A0_0F00;
+#[cfg(not(test))]
+const SET_POSTURE_MODE_SIG: [u8; 16] = [
+    0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x44, 0x89, 0xCD, 0x44, 0x89, 0xC3, 0x89,
+    0xD7,
+];
 
 #[cfg(not(test))]
-fn request_game_jump(me: &Ped<'_>) -> bool {
-    let at = game_addr(REQUEST_JUMP_EX_RVA);
-    let Some(r) = sys::query(at) else { return false };
-    if !r.readable() || at + REQUEST_JUMP_EX_SIG.len() > r.base + r.size {
-        return false;
+fn verify_site(rva: u32, sig: &[u8]) -> Option<usize> {
+    let at = game_addr(rva);
+    let r = sys::query(at)?;
+    if !r.readable() || at.checked_add(sig.len())? > r.base.checked_add(r.size)? {
+        return None;
     }
-    // SAFETY: committed and readable (checked above).
-    let code = unsafe { core::slice::from_raw_parts(at as *const u8, REQUEST_JUMP_EX_SIG.len()) };
-    if code != REQUEST_JUMP_EX_SIG {
-        return false;
-    }
+    // SAFETY: committed, readable, and within queried region bounds.
+    let code = unsafe { core::slice::from_raw_parts(at as *const u8, sig.len()) };
+    (code == sig).then_some(at)
+}
+
+#[cfg(not(test))]
+fn ped_ecs_id(me: &Ped<'_>) -> Option<u32> {
     let ped = me.entity().address();
-    if ped == 0 {
-        return false;
+    if ped < 0x10000 {
+        return None;
     }
-    let flags = 0u32;
-    // SAFETY: prologue verified; `ped` is the live player CPed and this runs on the game thread.
+    let addr = ped.checked_add(ENT_ID_OFFSET)?;
+    let r = sys::query(addr)?;
+    if !r.readable() || addr.checked_add(4)? > r.base.checked_add(r.size)? {
+        return None;
+    }
+    // SAFETY: `ped` is a live player CPed and `addr..addr+4` is committed and readable.
+    Some(unsafe { (addr as *const u32).read() })
+}
+
+#[cfg(not(test))]
+fn set_ragdoll_timer(me: &Ped<'_>, min_ms: i32, max_ms: i32) -> bool {
+    let Some(at) = verify_site(PED_START_RAGDOLL_TIMER_RVA, &PED_START_RAGDOLL_TIMER_SIG) else {
+        return false;
+    };
+    let Some(ecs_id) = ped_ecs_id(me) else {
+        return false;
+    };
+    // SAFETY: prologue verified; `ecs_id` belongs to the live player ped on the game thread.
     unsafe {
-        let f: extern "C" fn(usize, *const u32, usize, u32) -> usize = core::mem::transmute(at);
-        f(ped, &flags, 0, 0x200);
+        let f: extern "C" fn(u32, i32, i32, u8) -> usize = core::mem::transmute(at);
+        f(ecs_id, min_ms, max_ms, 0);
     }
     true
 }
 
 #[cfg(test)]
-fn request_game_jump(_me: &Ped<'_>) -> bool {
+fn set_ragdoll_timer(_me: &Ped<'_>, _min_ms: i32, _max_ms: i32) -> bool {
     false
 }
 
-/// A running dive's flight: the game's jump, pushed along the dive direction.
-#[derive(Clone, Copy, Debug)]
-struct Flight {
-    started_ms: u64,
-    /// The game took the launch velocity (the jump is under way).
-    airborne: bool,
-    /// The jump ended: the game zeroed the push (landed, or hit a wall).
-    landed: bool,
+#[cfg(not(test))]
+fn set_angular_velocity(me: &Ped<'_>, w: [f32; 3]) -> bool {
+    let Some(comp_at) = verify_site(PHYS_COMPONENT_RVA, &PHYS_COMPONENT_SIG) else {
+        return false;
+    };
+    let Some(set_at) = verify_site(PHYS_SET_ANGVEL_RVA, &PHYS_SET_ANGVEL_SIG) else {
+        return false;
+    };
+    let Some(ecs_id) = ped_ecs_id(me) else {
+        return false;
+    };
+    // SAFETY: both prologues verified; `ecs_id` is the live player ped on the game thread.
+    unsafe {
+        let get_comp: extern "C" fn(u32) -> usize = core::mem::transmute(comp_at);
+        let phys = get_comp(ecs_id);
+        if phys < 0x10000 {
+            return false;
+        }
+        #[repr(C, align(16))]
+        struct F4([f32; 4]);
+        let v = F4([w[0], w[1], w[2], 0.0]);
+        let set_ang: extern "C" fn(usize, *const F4) = core::mem::transmute(set_at);
+        set_ang(phys, &v);
+    }
+    true
 }
 
-/// The jump's wind-up takes ~0.5 s of game time, so ~1 s at 50% slow motion; give it this long
-/// (real time) to leave the ground before giving up.
-const JUMP_START_TIMEOUT_MS: u64 = 1_600;
-/// A flight that hasn't landed by then (real time) is let go.
-const FLIGHT_MAX_MS: u64 = 3_500;
+#[cfg(test)]
+fn set_angular_velocity(_me: &Ped<'_>, _w: [f32; 3]) -> bool {
+    false
+}
 
-fn fly_step(me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
+#[cfg(not(test))]
+fn posture_component(me: &Ped<'_>) -> Option<usize> {
+    let at = verify_site(GET_POSTURE_RVA, &GET_POSTURE_SIG)?;
+    let ecs_id = ped_ecs_id(me)?;
+    // SAFETY: prologue verified; `ecs_id` is the live player ped on the game thread.
+    let comp = unsafe {
+        let get_p: extern "C" fn(u32) -> usize = core::mem::transmute(at);
+        get_p(ecs_id)
+    };
+    (comp >= 0x10000).then_some(comp)
+}
+
+#[cfg(not(test))]
+fn read_posture_mode(me: &Ped<'_>) -> Option<u32> {
+    let comp = posture_component(me)?;
+    let addr = comp.checked_add(0x18)?;
+    let r = sys::query(addr)?;
+    if !r.readable() || addr.checked_add(4)? > r.base.checked_add(r.size)? {
+        return None;
+    }
+    // SAFETY: `comp + 0x18` is committed and readable.
+    Some(unsafe { (addr as *const u32).read() })
+}
+
+#[cfg(test)]
+fn read_posture_mode(_me: &Ped<'_>) -> Option<u32> {
+    None
+}
+
+#[cfg(not(test))]
+fn set_posture_mode(me: &Ped<'_>, mode: u32, immediate: u8) -> bool {
+    let Some(at) = verify_site(SET_POSTURE_MODE_RVA, &SET_POSTURE_MODE_SIG) else {
+        return false;
+    };
+    let Some(comp) = posture_component(me) else {
+        return false;
+    };
+    // SAFETY: prologue verified; `comp` is a live `CPedPostureComponent` on the game thread.
+    unsafe {
+        let set_mode: extern "C" fn(usize, u32, u8, i32) = core::mem::transmute(at);
+        set_mode(comp, mode, immediate, 0);
+    }
+    true
+}
+
+#[cfg(test)]
+fn set_posture_mode(_me: &Ped<'_>, _mode: u32, _immediate: u8) -> bool {
+    false
+}
+
+/// Live horizontal flight tracking for an active Euphoria dive.
+#[derive(Clone, Copy, Debug)]
+struct Flight {
+    /// Observed horizontal speed along the dive vector.
+    airborne: bool,
+    /// Horizontal sustain window finished (elapsed or stopped by wall/obstacle).
+    sustain_done: bool,
+    /// Peak vertical offset above dive start (m), for end-of-dive telemetry.
+    max_dz: f32,
+}
+
+fn fly_step(me: &Ped<'_>, st: &mut ModState) {
     let Some(mut f) = st.flight else { return };
-    if f.landed {
-        return;
-    }
-    let (h_speed, up_speed) = st.sm.power.launch_speeds(st.sm.style);
-    let dir = Vec3::new(st.sm.dir.x, st.sm.dir.y, 0.0);
-    if now_ms.saturating_sub(f.started_ms) > FLIGHT_MAX_MS {
-        f.landed = true;
-        st.flight = Some(f);
-        return;
-    }
-    let v = me.velocity().unwrap_or(Vec3::ZERO);
-    let along = v.x * dir.x + v.y * dir.y;
-    if !f.airborne {
-        if along > 0.5 * h_speed {
-            f.airborne = true;
-        } else if now_ms.saturating_sub(f.started_ms) > JUMP_START_TIMEOUT_MS {
-            viper::log!("dive-and-shoot v{MOD_VERSION}: the game did not start a jump; no dive");
-            f.landed = true;
-            st.flight = Some(f);
-            return;
-        } else {
-            // Launch: the game keeps it only once its jump has started (a tick or two).
-            let _ = me.set_velocity(dir * h_speed + Vec3::new(0.0, 0.0, up_speed));
-            st.flight = Some(f);
-            return;
+    if let (Some(start), Ok(pos)) = (st.dive_start_pos, me.position()) {
+        let dz = pos.z - start.z;
+        if dz.is_finite() && dz > f.max_dz {
+            f.max_dz = dz;
         }
     }
-    if along < 0.35 * h_speed {
-        // Landed (or stopped by a wall): the game owns the ped again.
-        f.landed = true;
+    if f.sustain_done {
         st.flight = Some(f);
         return;
     }
-    // Keep the horizontal speed; gravity keeps the vertical one.
-    let _ = me.set_velocity(Vec3::new(dir.x * h_speed, dir.y * h_speed, v.z));
+
+    let phys = st.sm.power.physics(st.sm.style);
+    let dir = Vec3::new(st.sm.dir.x, st.sm.dir.y, 0.0);
+    let game_elapsed = st.sm.game_elapsed_ms();
+    let v = me.velocity().unwrap_or(Vec3::ZERO);
+    let along = v.x * dir.x + v.y * dir.y;
+    if along >= 0.45 * phys.h_speed {
+        f.airborne = true;
+    }
+
+    if game_elapsed >= phys.sustain_game_ms {
+        f.sustain_done = true;
+        st.flight = Some(f);
+        return;
+    }
+
+    // Wall / obstacle stop once flight has established momentum.
+    if f.airborne && game_elapsed >= phys.pitch_game_ms && along < 0.25 * phys.h_speed {
+        f.sustain_done = true;
+        st.flight = Some(f);
+        return;
+    }
+
+    // Launch window: enforce low-arc velocity and pitch torque so the ped dives flat forward/side/back.
+    // Sustain window: carry horizontal speed while gravity pulls the body cleanly toward the ground.
+    let vz = if game_elapsed < phys.pitch_game_ms {
+        phys.up_speed
+    } else {
+        v.z.min(0.45)
+    };
+    let _ = me.set_velocity(Vec3::new(dir.x * phys.h_speed, dir.y * phys.h_speed, vz));
+    if game_elapsed < phys.pitch_game_ms {
+        let _ = set_angular_velocity(me, compute_dive_angular_velocity(dir, phys.pitch_rate));
+    }
     st.flight = Some(f);
 }
 
@@ -1389,25 +1710,18 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         }
 
         let mut st = state.borrow_mut();
-        // The dive lasts as long as the game's jump: until it lands, the state machine stays in
-        // its airborne phase (slow motion and shooting go on).
-        if st.flight.is_some_and(|f| !f.landed) {
-            let hold_at = st.sm.style.airborne_end_ms().saturating_sub(TICK_INTERVAL_MS * 2);
-            if now_ms.saturating_sub(st.sm.started_ms) > hold_at {
-                st.sm.started_ms = now_ms.saturating_sub(hold_at);
-            }
-        }
         let act = st.sm.tick(now_ms);
         apply_tick_actions(g, &me, &mut st, act, now_ms);
         if !st.sm.is_active() {
+            let flight = st.flight.take();
             if let (Some(from), Ok(to)) = (st.dive_start_pos.take(), me.position()) {
                 let d = to - from;
-                let flew = st.flight.take().is_some_and(|f| f.airborne);
+                let max_dz = flight.map_or(0.0, |f| f.max_dz);
                 viper::log!(
-                    "dive-and-shoot v{MOD_VERSION}: dive ended, moved {:.1} m (up {:.1} m){}",
+                    "dive-and-shoot v{MOD_VERSION}: dive ended, moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m)",
                     Vec3::new(d.x, d.y, 0.0).distance(Vec3::ZERO),
-                    d.z,
-                    if flew { "" } else { ", the jump never started" }
+                    max_dz,
+                    d.z
                 );
             }
         }
@@ -1587,7 +1901,7 @@ impl DiveShootMenu {
                 .detail(cfg.power.label())
                 .description("Horizontal lunge distance & launch impulse"),
             Row::toggle("Dodge I-Frames (0.35s)", cfg.dodge_iframes)
-                .description("Brief anti-ragdoll & grazing protection during launch"),
+                .description("Brief bullet & vehicle grazing protection during dive launch"),
             Row::action("Test Dive Now")
                 .detail(st.dive_key.clone())
                 .description("Trigger a dive immediately (or press your bound hotkey)"),
@@ -1836,9 +2150,82 @@ mod tests {
     }
 
     #[test]
+    fn dive_physics_are_low_arc_horizontal_not_high_jump() {
+        let styles = [DiveStyle::ShootdodgeDive, DiveStyle::CombatRoll];
+        let powers = [DivePower::Short, DivePower::Normal, DivePower::Long];
+        for style in styles {
+            let short = DivePower::Short.physics(style);
+            let normal = DivePower::Normal.physics(style);
+            let long = DivePower::Long.physics(style);
+            assert!(short.h_speed < normal.h_speed && normal.h_speed < long.h_speed);
+            assert!(short.sustain_game_ms < normal.sustain_game_ms && normal.sustain_game_ms < long.sustain_game_ms);
+
+            for power in powers {
+                let p = power.physics(style);
+                // Horizontal velocity must strongly dominate vertical lift (no upright high-jump).
+                assert!(
+                    p.h_speed / p.up_speed >= 3.5,
+                    "{style:?}/{power:?}: h/z ratio {:.2} too vertical",
+                    p.h_speed / p.up_speed
+                );
+                // Ballistic peak rise v_z^2 / (2g) must stay low (<= 0.30 m).
+                let peak_lift_m = (p.up_speed * p.up_speed) / (2.0 * 9.81);
+                assert!(
+                    peak_lift_m <= 0.30,
+                    "{style:?}/{power:?}: peak lift {peak_lift_m:.2}m is a high jump"
+                );
+                assert!(p.pitch_rate >= 4.0);
+                assert!(p.pitch_game_ms < p.sustain_game_ms);
+                assert!(p.ragdoll_min_ms > 0 && p.ragdoll_min_ms < p.ragdoll_max_ms);
+                assert!(p.sustain_game_ms <= p.ragdoll_min_ms as u64);
+            }
+        }
+        // Combat Roll must stay lower and tighter than Shootdodge Dive.
+        for power in powers {
+            let sd = power.physics(DiveStyle::ShootdodgeDive);
+            let cr = power.physics(DiveStyle::CombatRoll);
+            assert!(cr.up_speed < sd.up_speed);
+            assert!(cr.sustain_game_ms < sd.sustain_game_ms);
+            assert!(cr.ragdoll_max_ms < sd.ragdoll_max_ms);
+        }
+    }
+
+    #[test]
+    fn angular_velocity_pitches_torso_into_dive_direction() {
+        let rate = 4.8f32;
+        let dirs = [
+            Vec3::new(0.0, 1.0, 0.0),   // Forward (North)
+            Vec3::new(0.0, -1.0, 0.0),  // Backward (South)
+            Vec3::new(1.0, 0.0, 0.0),   // Right (East)
+            Vec3::new(-1.0, 0.0, 0.0),  // Left (West)
+            Vec3::new(0.70710678, 0.70710678, 0.0),
+        ];
+        for dir in dirs {
+            let w = compute_dive_angular_velocity(dir, rate);
+            // Cross product w × (0, 0, 1) = (w[1], -w[0], 0) must equal dir * rate.
+            let tip_vel = Vec3::new(w[1], -w[0], 0.0);
+            assert_vec_near(tip_vel, dir * rate, 1e-4);
+            assert_eq!(w[2], 0.0);
+        }
+        // Non-finite inputs return zero torque safely.
+        assert_eq!(compute_dive_angular_velocity(Vec3::new(f32::NAN, 1.0, 0.0), rate), [0.0, 0.0, 0.0]);
+        assert_eq!(compute_dive_angular_velocity(Vec3::new(0.0, 1.0, 0.0), f32::INFINITY), [0.0, 0.0, 0.0]);
+    }
+
+    fn advance_ticks(sm: &mut DiveStateMachine, start_ms: u64, end_ms: u64, step_ms: u64) -> TickActions {
+        let mut t = start_ms;
+        let mut last = TickActions::idle();
+        while t < end_ms {
+            t = (t + step_ms).min(end_ms);
+            last = sm.tick(t);
+        }
+        last
+    }
+
+    #[test]
     fn state_machine_full_lifecycle_and_slowmo_restore() {
         let mut sm = DiveStateMachine::default();
-        let cfg = DiveConfig::default();
+        let cfg = DiveConfig::default(); // ShootdodgeDive, 50% slow-mo
         assert_eq!(sm.phase(), DivePhase::Idle);
 
         // Start dive at t = 1000ms -> Launching.
@@ -1852,50 +2239,71 @@ mod tests {
         assert!(act0.allow_shooting);
         assert!(!act0.restore_all);
 
-        // Second tick during Launching must not re-apply launch impulse.
+        // Second tick during Launching must not re-apply launch impulse (40ms real = 20ms game < 120ms).
         let act1 = sm.tick(1_040);
         assert_eq!(act1.phase, DivePhase::Launching);
         assert!(!act1.apply_launch_impulse);
 
-        // Airborne at t = 1200ms (elapsed 200ms < 350ms -> i-frames still active).
-        let act2 = sm.tick(1_200);
+        // Advance in 20ms steps to t = 1400ms (400ms real * 0.5 = 200ms game -> Airborne, i-frames ON).
+        let act2 = advance_ticks(&mut sm, 1_040, 1_400, 20);
         assert_eq!(act2.phase, DivePhase::Airborne);
         assert!(act2.iframes_active);
         assert!(act2.sustain_airborne_factor > 0.0);
         assert_eq!(act2.desired_time_scale, Some(0.50));
         assert!(act2.allow_shooting);
 
-        // Airborne at t = 1400ms (elapsed 400ms >= 350ms -> i-frames expired).
-        let act3 = sm.tick(1_400);
+        // Advance to t = 1800ms (800ms real * 0.5 = 400ms game >= 350ms -> i-frames expired, still Airborne).
+        let act3 = advance_ticks(&mut sm, 1_400, 1_800, 20);
         assert_eq!(act3.phase, DivePhase::Airborne);
         assert!(!act3.iframes_active);
 
-        // LandingRoll at t = 1950ms (elapsed 950ms -> slow-mo ramping back toward 1.0).
-        let act4 = sm.tick(1_950);
+        // Advance into LandingRoll slow-mo ramp-out (game elapsed ~800ms > 960 - 220 = 740ms).
+        let act4 = advance_ticks(&mut sm, 1_800, 2_580, 20);
         assert_eq!(act4.phase, DivePhase::LandingRoll);
         assert!(act4.allow_shooting);
         let scale = act4.desired_time_scale.expect("slow-mo ramping");
-        assert!(scale > 0.50 && scale < 1.0);
+        assert!(scale > 0.50 && scale < 1.0, "expected ramp scale in (0.5, 1.0), got {scale}");
 
-        // Completion at t = 2100ms (elapsed 1100ms) -> Cooldown + restore_all!
-        let act5 = sm.tick(2_100);
-        assert_eq!(act5.phase, DivePhase::Cooldown);
-        assert!(act5.restore_all);
-        assert_eq!(act5.desired_time_scale, None);
-        assert!(!act5.iframes_active);
-        assert!(!act5.allow_shooting);
+        // Step until completion -> Cooldown + restore_all!
+        let mut t = 2_580;
+        let mut done = act4;
+        while done.phase != DivePhase::Cooldown && t < 4_000 {
+            t += 20;
+            done = sm.tick(t);
+        }
+        assert_eq!(done.phase, DivePhase::Cooldown);
+        assert!(done.restore_all);
+        assert_eq!(done.desired_time_scale, None);
+        assert!(!done.iframes_active);
+        assert!(!done.allow_shooting);
 
         // Cannot re-trigger during cooldown.
-        let err = sm.start(2_200, Vec3::new(0.0, 1.0, 0.0), DiveDirKind::Forward, cfg);
+        let err = sm.start(t + 100, Vec3::new(0.0, 1.0, 0.0), DiveDirKind::Forward, cfg);
         assert!(err.is_err());
-        assert_eq!(err.unwrap_err(), 350);
+        assert_eq!(err.unwrap_err(), COOLDOWN_DURATION_MS - 100);
 
-        // After cooldown (2100 + 450 = 2550ms) -> returns to Idle and accepts new dive.
-        let act6 = sm.tick(2_550);
+        // After cooldown -> returns to Idle and accepts new dive.
+        let act6 = sm.tick(t + COOLDOWN_DURATION_MS);
         assert_eq!(act6.phase, DivePhase::Idle);
         assert!(sm
-            .start(2_550, Vec3::new(1.0, 0.0, 0.0), DiveDirKind::Right, cfg)
+            .start(t + COOLDOWN_DURATION_MS, Vec3::new(1.0, 0.0, 0.0), DiveDirKind::Right, cfg)
             .is_ok());
+    }
+
+    #[test]
+    fn real_time_safety_cap_always_restores_slowmo() {
+        let mut sm = DiveStateMachine::default();
+        let cfg = DiveConfig {
+            slow_mo: SlowMoPreset::Heavy,
+            ..DiveConfig::default()
+        };
+        sm.start(1_000, Vec3::new(0.0, 1.0, 0.0), DiveDirKind::Forward, cfg)
+            .unwrap();
+        // Even if frames stall and only a single late tick arrives past MAX_REAL_DIVE_MS, restore_all fires.
+        let done = sm.tick(1_000 + MAX_REAL_DIVE_MS);
+        assert_eq!(done.phase, DivePhase::Cooldown);
+        assert!(done.restore_all);
+        assert_eq!(done.desired_time_scale, None);
     }
 
     #[test]
@@ -1935,9 +2343,9 @@ mod tests {
             .start(100, Vec3::new(1.0, 0.0, 0.0), DiveDirKind::Right, cfg)
             .unwrap();
         assert_eq!(a0.desired_time_scale, None);
-        assert_eq!(sm.tick(400).phase, DivePhase::Airborne);
-        assert_eq!(sm.tick(480).phase, DivePhase::LandingRoll);
-        let done = sm.tick(820);
+        assert_eq!(advance_ticks(&mut sm, 100, 300, 20).phase, DivePhase::Airborne);
+        assert_eq!(advance_ticks(&mut sm, 300, 460, 20).phase, DivePhase::LandingRoll);
+        let done = advance_ticks(&mut sm, 460, 740, 20);
         assert_eq!(done.phase, DivePhase::Cooldown);
         assert!(done.restore_all);
     }

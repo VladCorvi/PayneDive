@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.1.10
+
+- **Fixed: diving now launches a genuine horizontal dive instead of a vertical high jump.**
+  In 0.1.9 the mod triggered GTA VI's standing jump (`Ped_RequestJumpEx`) with an upward launch
+  impulse, which left the character upright and jumping high into the air instead of diving. Now
+  the dive triggers GTA VI's native Euphoria dive-fall with a low-arc horizontal lunge, directional
+  body pitch (forward, sideways, or backward Max Payne-style), automatic timed get-up recovery, and
+  zero fall damage — still with zero teleporting and zero skeleton pose flickering.
+- **Game-time scaled Bullet Time**: slow-motion presets (`50%` / `35%` / `Off`) now scale dive
+  timing cleanly with simulation time so slow-mo stretches the dive smoothly without cutting the arc
+  short, and always restores `1.0x` on recovery or unload.
+- **Combat Roll** uses a tighter, lower horizontal roll with quicker recovery; your weapon stays
+  equipped and reticle shooting continues working throughout both Shootdodge Dive and Combat Roll.
+
 ## v0.1.9
 
 - **Fixed: the dive no longer teleports or flickers.** Up to 0.1.8 the mod placed you along the
