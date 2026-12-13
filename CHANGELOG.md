@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.1.11
+
+- **Fixed: real Max Payne shooting while diving (works on DualSense, Xbox, and Mouse/Keyboard).**
+  - Mid-dive shooting now fires directly through GTA VI's native `CWeapon_FireFromArgs` path on
+    your actual equipped firearm (real gunshot audio, muzzle flash, tracers, shell casings, ammo
+    use, and NPC/prop hit damage), with `SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY_NEW`
+    fallback.
+  - Added `INPUT_FRONTEND_RT` and `INPUT_CURSOR_ACCEPT` / `INPUT_VEH_ATTACK` fire detection so R2 /
+    RT on native DualSense & Xbox controllers and mouse left-click fire reliably even when GTA VI
+    suppresses `INPUT_ATTACK` during a dive.
+  - Fixed a bug where our own fired shot updated `last_fired_ms()` and throttled subsequent rounds.
+- **Improved action dive feel & Bullet Time**: Shootdodge Dive now orients toward your aim heading
+  at launch, glides smoothly on a low horizontal arc (`40%` / `30%` / `Off` Bullet Time), and keeps
+  your weapon ready throughout both the airborne leap and ground slide.
+- **Fixed Combat Roll & added Trigger Mode selector**: Combat Roll now applies high-rate rotational
+  spin (`13–14.5 rad/s`) for a fast, tight 360-degree tactical roll with quick stand-up recovery.
+  Added a 3-way **Trigger Mode** menu row (`Aim + Jump`, `Sprint + Aim + Jump`, or `Hotkey Only`)
+  so you can choose whether `Aim + Jump` triggers Dive & Shoot or stays untouched.
+
 ## v0.1.10
 
 - **Fixed: diving now launches a genuine horizontal dive instead of a vertical high jump.**

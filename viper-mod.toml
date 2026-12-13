@@ -2,6 +2,6 @@
 id = "dive-and-shoot"
 dll = "viper_dive_and_shoot.dll"
 name = "Dive & Shoot (Max Payne Shootdodge)"
-description = "Max Payne-style shootdodge dive and combat roll while shooting on land. Trigger with Aim + Jump (RMB+Space / LT+A / L2+Cross on DualSense) or 1 (the digit-row 1, rebindable) to dive horizontally forward, sideways, or backward while continuously firing at your reticle. Uses GTA VI's native Euphoria dive physics with directional body pitch and smooth get-up recovery: no teleporting, no pose flickering, and no vertical high-jump. Includes optional Bullet Time slow-mo (50%/35%/Off), Shootdodge Dive vs Combat Roll styles, configurable dive power, and brief 0.35s dodge i-frames."
+description = "Max Payne-style shootdodge action dive and 360-degree tactical combat roll while shooting on land. Trigger with Aim + Jump (RMB+Space / LT+A / L2+Cross on DualSense), Sprint + Aim + Jump, or 1 (the digit-row 1, rebindable) to dive or roll forward, sideways, or backward while firing real rounds from your equipped weapon directly toward your crosshair (native gunshot audio, muzzle flash, tracers, and hit damage via CWeapon_FireFromArgs). Includes Bullet Time slow-mo (40%/30%/Off), Shootdodge Dive vs 360 Combat Roll styles, configurable dive power, and brief 0.35s dodge i-frames."
 license = "GPL-3.0-or-later"
 abi = 2

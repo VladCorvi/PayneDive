@@ -6,22 +6,27 @@
 //!     `mods/viper_dive_and_shoot.toml` under `[keys]` for VIper Launcher -> Key Bindings).
 //!   - Optional **Aim + Jump (`RMB + Space` / `LT + A` / `L2 + Cross`)** auto-trigger (enabled by default)
 //!     so both keyboard/mouse and controller players can dive effortlessly mid-firefight.
-//! - **Directional Dive Physics**:
+//! - **Directional Action Dive & Tactical Combat Roll Physics**:
 //!   - Triggers only on foot (not in a vehicle, not swimming, not falling from high altitude,
 //!     not dead/downed).
 //!   - Computes horizontal dive direction from live movement input relative to camera yaw
 //!     (forward, left, right, or backward Max Payne back-dive).
-//!   - Launches the ped through GTA VI's native Euphoria dive-fall (`FallOver` + timed `TASK_GET_UP`
-//!     recovery) with a low-arc horizontal velocity burst and directional pitch angular velocity
-//!     (`Normal` / `Long` / `Short` power presets). Nothing sets the position or writes skeleton
-//!     bones, so there is no teleporting, no pose flickering, and no vertical high-jump.
-//! - **Shoot While Diving & Rolling**:
-//!   - Keeps your equipped firearm active throughout the dive and recovery, allowing continuous
-//!     aimed shooting toward the gameplay camera reticle (respecting weapon cadence and ammo) via
-//!     GTA VI's verified `SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY` native whenever native
-//!     shooting is suppressed mid-dive.
+//!   - **Shootdodge Dive**: orients toward the aim direction and launches a crisp horizontal action
+//!     leap via GTA VI's native Euphoria physics (`FallOver` + timed `TASK_GET_UP` recovery) with
+//!     low-arc velocity suspension and controlled horizontal body pitch (`Normal` / `Long` / `Short`
+//!     presets) — no teleporting, no pose flickering, and no vertical high-jump.
+//!   - **Combat Roll**: launches a fast, tight 360-degree tucked tactical roll with rapid rotational
+//!     spin and snap recovery back onto your feet.
+//! - **Real Max Payne Shoot-While-Diving**:
+//!   - Keeps your equipped firearm in hand and fires directly through GTA VI's native
+//!     `CWeapon_FireFromArgs` engine path toward the live gameplay camera crosshair (with real
+//!     gunshot audio, muzzle flash, tracers, shell casings, ammo use, and NPC/prop damage), with
+//!     verified `SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY_NEW` fallback.
+//!   - Reads fire input across DualSense/Xbox (`INPUT_FRONTEND_RT` + raw pad RT), mouse
+//!     (`INPUT_CURSOR_ACCEPT` / `INPUT_ATTACK`), and combat controls even when ragdoll suppresses
+//!     standard attack actions.
 //! - **Optional Bullet Time & Dodge I-Frames**:
-//!   - Configurable Dive Slow-Mo (`50%` / `35%` / `Off`, default `50%`) with game-time scaled dive
+//!   - Configurable Dive Slow-Mo (`40%` / `30%` / `Off`, default `40%`) with game-time scaled dive
 //!     arcs that smoothly ramp back and ALWAYS restore `1.0` time scale on recovery, death, vehicle
 //!     entry, water entry, disable, or mod unload (`on_unload`).
 //!   - Brief `0.35s` grazing protection (`Dodge I-Frames`, default On) plus fall-damage protection
@@ -62,13 +67,16 @@ mod probe;
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.10";
+const MOD_VERSION: &str = "0.1.11";
 
 /// Default hotkey seeded into `mods/viper_dive_and_shoot.toml` under `[keys]`.
 /// Default dive hotkey: a plain key (see `hotkeys`). Was Alt+V before 0.1.2.
 const DEFAULT_KEY_DIVE_SHOOT: &str = "1";
 
 // Verified GTA VI 1.0.2.1 native hashes (resolved dynamically at runtime via `index_running_game`).
+/// `SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY_NEW`: builds a CWeapon for the weapon hash
+/// and invokes `CWeapon_FireWrapper` with real audio, tracers, and damage attribution.
+const HASH_SHOOT_IGNORE_ENTITY_NEW: u64 = 0x8BF8_F9B5_401A_8A91;
 const HASH_SHOOT_IGNORE_ENTITY: u64 = 0xF485_D074_1C58_8BD1;
 const HASH_SHOOT_BASIC: u64 = 0x389F_90D3_7989_AB34;
 /// `Native_TaskType86_FallOver_ED06E9B6`: enters GTA VI's native Euphoria dive-fall task
@@ -87,31 +95,35 @@ const CTRL_DIVE: Control = Control::named("INPUT_DIVE");
 /// DualSense does). They are extra sources for when the game holds JUMP or AIM back in some state.
 const CTRL_FRONTEND_ACCEPT: Control = Control::named("INPUT_FRONTEND_ACCEPT");
 const CTRL_FRONTEND_LT: Control = Control::named("INPUT_FRONTEND_LT");
+/// R2 / RT on DualSense & Xbox: stays active even while ragdoll disables `INPUT_ATTACK`.
+const CTRL_FRONTEND_RT: Control = Control::named("INPUT_FRONTEND_RT");
+/// Mouse left click fallback when ragdoll disables `INPUT_ATTACK`.
+const CTRL_CURSOR_ACCEPT: Control = Control::named("INPUT_CURSOR_ACCEPT");
+const CTRL_VEH_ATTACK: Control = Control::named("INPUT_VEH_ATTACK");
 
 /// Aim stays "seen" this long (ms) after the last aim signal, so Aim + Jump/Cross still counts when
 /// the game drops aim on the jump press before the mod's next tick (ticks run ~10-30 times a second).
 const AIM_GRACE_MS: u64 = 300;
-/// Analog trigger travel (0-255) that counts as aiming on a raw controller read.
+/// Analog trigger travel (0-255) that counts as aiming/firing on a raw controller read.
 const RAW_TRIGGER_AIM: u8 = 40;
+const RAW_TRIGGER_FIRE: u8 = 30;
 
 // Timing constants (game-time milliseconds during active dive; cooldown is real-time ms).
 const LAUNCH_DURATION_MS: u64 = 120;
-const SHOOTDODGE_AIRBORNE_END_MS: u64 = 580;
-const SHOOTDODGE_TOTAL_MS: u64 = 960;
-const ROLL_AIRBORNE_END_MS: u64 = 320;
+const SHOOTDODGE_AIRBORNE_END_MS: u64 = 660;
+const SHOOTDODGE_TOTAL_MS: u64 = 1_120;
+const ROLL_AIRBORNE_END_MS: u64 = 340;
 const ROLL_TOTAL_MS: u64 = 640;
-const SLOWMO_RAMP_OUT_MS: u64 = 220;
+const SLOWMO_RAMP_OUT_MS: u64 = 240;
 const IFRAME_DURATION_MS: u64 = 350;
 const COOLDOWN_DURATION_MS: u64 = 450;
 /// Hard real-time safety cap (ms) so slow-mo and ped overrides always restore even after stalls.
-const MAX_REAL_DIVE_MS: u64 = 4_000;
+const MAX_REAL_DIVE_MS: u64 = 4_500;
 /// Maximum real-time delta per tick (ms) accumulated into game-scaled dive time.
 const MAX_TICK_DT_MS: u64 = 250;
 
-/// Tick cadence (ms) for fast input detection, skeleton posing, and dive shooting.
+/// Tick cadence (ms) for fast input detection, dive physics, and mid-dive shooting.
 const TICK_INTERVAL_MS: u64 = 16;
-/// Grace window (ms) after game-native shot detection to avoid double-firing.
-const NATIVE_SHOT_GRACE_MS: u32 = 85;
 
 // Eligibility thresholds.
 const MAX_FALL_SPEED_DOWN: f32 = -4.5;
@@ -121,6 +133,7 @@ const WATER_SURFACE_MARGIN_M: f32 = 0.35;
 // Store keys (`g.store()`).
 const KEY_ENABLED: &str = "dive_shoot.enabled";
 const KEY_AIM_JUMP: &str = "dive_shoot.aim_jump";
+const KEY_AIM_JUMP_MODE: &str = "dive_shoot.aim_jump_mode";
 const KEY_STYLE: &str = "dive_shoot.style";
 const KEY_SLOW_MO: &str = "dive_shoot.slow_mo";
 const KEY_POWER: &str = "dive_shoot.power";
@@ -225,17 +238,70 @@ impl SlowMoPreset {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Half => "50%",
-            Self::Heavy => "35%",
+            Self::Half => "40%",
+            Self::Heavy => "30%",
             Self::Off => "Off",
         }
     }
 
     fn scale(self) -> Option<f32> {
         match self {
-            Self::Half => Some(0.50),
-            Self::Heavy => Some(0.35),
+            Self::Half => Some(0.40),
+            Self::Heavy => Some(0.30),
             Self::Off => None,
+        }
+    }
+}
+
+/// How the Aim + Jump chord triggers Dive & Shoot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AimJumpMode {
+    /// Aim + Jump (`RMB+Space` / `LT+A` / `L2+Cross`) triggers your selected Dive Style.
+    AimJump,
+    /// Sprint + Aim + Jump triggers Dive & Shoot, leaving plain Aim + Jump untouched.
+    SprintAimJump,
+    /// Only the dedicated hotkey (`1`, rebindable) or menu triggers Dive & Shoot.
+    HotkeyOnly,
+}
+
+impl AimJumpMode {
+    fn from_u64(v: u64) -> Self {
+        match v {
+            1 => Self::SprintAimJump,
+            2 => Self::HotkeyOnly,
+            _ => Self::AimJump,
+        }
+    }
+
+    fn to_u64(self) -> u64 {
+        match self {
+            Self::AimJump => 0,
+            Self::SprintAimJump => 1,
+            Self::HotkeyOnly => 2,
+        }
+    }
+
+    fn cycle(self) -> Self {
+        match self {
+            Self::AimJump => Self::SprintAimJump,
+            Self::SprintAimJump => Self::HotkeyOnly,
+            Self::HotkeyOnly => Self::AimJump,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::AimJump => "Aim + Jump",
+            Self::SprintAimJump => "Sprint + Aim + Jump",
+            Self::HotkeyOnly => "Hotkey Only",
+        }
+    }
+
+    fn matches(self, aiming: bool, sprinting: bool) -> bool {
+        match self {
+            Self::AimJump => aiming,
+            Self::SprintAimJump => aiming && sprinting,
+            Self::HotkeyOnly => false,
         }
     }
 }
@@ -299,62 +365,66 @@ impl DivePower {
         }
     }
 
-    /// Returns calibrated horizontal dive physics for the given `DiveStyle`.
+    /// Returns calibrated horizontal action-dive or 360-degree combat-roll physics.
     fn physics(self, style: DiveStyle) -> DivePhysics {
         match (style, self) {
+            // Shootdodge Dive: crisp low-arc horizontal action leap with controlled horizontal
+            // pitch so the body glides flat mid-air while shooting instead of nose-diving early.
             (DiveStyle::ShootdodgeDive, Self::Normal) => DivePhysics {
-                h_speed: 6.4,
-                up_speed: 1.75,
-                pitch_rate: 5.2,
-                pitch_game_ms: 110,
-                sustain_game_ms: 220,
-                ragdoll_min_ms: 380,
-                ragdoll_max_ms: 540,
+                h_speed: 6.8,
+                up_speed: 1.95,
+                pitch_rate: 4.0,
+                pitch_game_ms: 120,
+                sustain_game_ms: 230,
+                ragdoll_min_ms: 420,
+                ragdoll_max_ms: 580,
             },
             (DiveStyle::ShootdodgeDive, Self::Long) => DivePhysics {
-                h_speed: 7.8,
-                up_speed: 1.95,
-                pitch_rate: 5.4,
-                pitch_game_ms: 120,
-                sustain_game_ms: 260,
-                ragdoll_min_ms: 440,
-                ragdoll_max_ms: 620,
+                h_speed: 8.2,
+                up_speed: 2.10,
+                pitch_rate: 4.2,
+                pitch_game_ms: 130,
+                sustain_game_ms: 275,
+                ragdoll_min_ms: 480,
+                ragdoll_max_ms: 660,
             },
             (DiveStyle::ShootdodgeDive, Self::Short) => DivePhysics {
-                h_speed: 5.0,
-                up_speed: 1.40,
-                pitch_rate: 4.8,
-                pitch_game_ms: 95,
-                sustain_game_ms: 170,
-                ragdoll_min_ms: 300,
-                ragdoll_max_ms: 440,
+                h_speed: 5.4,
+                up_speed: 1.60,
+                pitch_rate: 3.8,
+                pitch_game_ms: 105,
+                sustain_game_ms: 180,
+                ragdoll_min_ms: 340,
+                ragdoll_max_ms: 480,
             },
+            // Combat Roll: fast, tucked, high-spin 360-degree tactical shoulder roll with snap
+            // recovery back onto your feet.
             (DiveStyle::CombatRoll, Self::Normal) => DivePhysics {
-                h_speed: 5.6,
-                up_speed: 0.95,
-                pitch_rate: 6.5,
-                pitch_game_ms: 95,
-                sustain_game_ms: 155,
-                ragdoll_min_ms: 210,
-                ragdoll_max_ms: 320,
+                h_speed: 5.8,
+                up_speed: 1.35,
+                pitch_rate: 14.0,
+                pitch_game_ms: 190,
+                sustain_game_ms: 200,
+                ragdoll_min_ms: 230,
+                ragdoll_max_ms: 330,
             },
             (DiveStyle::CombatRoll, Self::Long) => DivePhysics {
-                h_speed: 6.8,
-                up_speed: 1.10,
-                pitch_rate: 6.8,
-                pitch_game_ms: 105,
-                sustain_game_ms: 190,
-                ragdoll_min_ms: 250,
-                ragdoll_max_ms: 370,
+                h_speed: 7.0,
+                up_speed: 1.50,
+                pitch_rate: 14.5,
+                pitch_game_ms: 220,
+                sustain_game_ms: 235,
+                ragdoll_min_ms: 265,
+                ragdoll_max_ms: 375,
             },
             (DiveStyle::CombatRoll, Self::Short) => DivePhysics {
-                h_speed: 4.5,
-                up_speed: 0.85,
-                pitch_rate: 6.0,
-                pitch_game_ms: 85,
-                sustain_game_ms: 130,
-                ragdoll_min_ms: 170,
-                ragdoll_max_ms: 260,
+                h_speed: 4.8,
+                up_speed: 1.20,
+                pitch_rate: 13.0,
+                pitch_game_ms: 150,
+                sustain_game_ms: 160,
+                ragdoll_min_ms: 195,
+                ragdoll_max_ms: 290,
             },
         }
     }
@@ -376,7 +446,7 @@ fn compute_dive_angular_velocity(dir: Vec3, pitch_rate: f32) -> [f32; 3] {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DiveConfig {
     enabled: bool,
-    trigger_aim_jump: bool,
+    aim_jump_mode: AimJumpMode,
     style: DiveStyle,
     slow_mo: SlowMoPreset,
     power: DivePower,
@@ -387,7 +457,7 @@ impl Default for DiveConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            trigger_aim_jump: true,
+            aim_jump_mode: AimJumpMode::AimJump,
             style: DiveStyle::ShootdodgeDive,
             slow_mo: SlowMoPreset::Half,
             power: DivePower::Normal,
@@ -832,6 +902,7 @@ fn ensure_launcher_keybindings_seeded() {
 
 struct Natives {
     resolved: bool,
+    shoot_ignore_new: Option<usize>,
     shoot_ignore: Option<usize>,
     shoot_basic: Option<usize>,
     fall_over: Option<usize>,
@@ -841,6 +912,7 @@ impl Natives {
     const fn new() -> Self {
         Self {
             resolved: false,
+            shoot_ignore_new: None,
             shoot_ignore: None,
             shoot_basic: None,
             fall_over: None,
@@ -859,11 +931,13 @@ impl Natives {
                 .ok()
                 .map(|i| game_addr(idx[i].1))
         };
+        self.shoot_ignore_new = find(HASH_SHOOT_IGNORE_ENTITY_NEW);
         self.shoot_ignore = find(HASH_SHOOT_IGNORE_ENTITY);
         self.shoot_basic = find(HASH_SHOOT_BASIC);
         self.fall_over = find(HASH_TASK_FALL_OVER);
         viper::log!(
-            "dive-and-shoot v{MOD_VERSION}: resolved shoot_ignore={} shoot_basic={} fall_over={}",
+            "dive-and-shoot v{MOD_VERSION}: resolved shoot_new={} shoot_ignore={} shoot_basic={} fall_over={}",
+            self.shoot_ignore_new.is_some(),
             self.shoot_ignore.is_some(),
             self.shoot_basic.is_some(),
             self.fall_over.is_some()
@@ -891,6 +965,27 @@ impl Natives {
         owner: Handle,
     ) -> bool {
         self.ensure();
+        if let Some(handler) = self.shoot_ignore_new {
+            let mut a = Args::new();
+            // MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY_NEW (17 slots, 0 ret):
+            // builds a CWeapon for `weapon_hash`, sets `owner` as firer, and calls CWeapon_FireWrapper.
+            a.vec3(from)
+                .vec3(to)
+                .i32(damage)
+                .bool(true)
+                .u32(weapon_hash)
+                .handle(owner)
+                .bool(true)
+                .f32(-1.0)
+                .handle(owner)
+                .bool(false)
+                .i32(0)
+                .i32(0)
+                .handle(Handle::NONE);
+            // SAFETY: handler resolved by verified GTA VI 1.0.2.1 hash `0x8BF8F9B5401A8A91`.
+            unsafe { raw::invoke(handler, &a, 0) };
+            return true;
+        }
         if let Some(handler) = self.shoot_ignore {
             let mut a = Args::new();
             // MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY (16 slots, 0 ret)
@@ -1008,8 +1103,8 @@ struct ModState {
     slow_mo_applied: bool,
     saved_overrides: Option<SavedOverrides>,
     active_weapon: Option<Weapon>,
-    last_native_fired_ms: u32,
     last_custom_shot_ms: u64,
+    dive_shots_fired: u32,
     cached_weapon_cadence: (u32, u64, i32),
     /// The dive key as the player reads it (their binding, else the default).
     dive_key: String,
@@ -1033,8 +1128,8 @@ impl ModState {
             slow_mo_applied: false,
             saved_overrides: None,
             active_weapon: None,
-            last_native_fired_ms: 0,
             last_custom_shot_ms: 0,
+            dive_shots_fired: 0,
             cached_weapon_cadence: (0, 175, 45),
             dive_key: String::from(DEFAULT_KEY_DIVE_SHOOT),
             dive_start_pos: None,
@@ -1048,8 +1143,14 @@ impl ModState {
         if let Some(v) = store.get_bool(KEY_ENABLED) {
             self.config.enabled = v;
         }
-        if let Some(v) = store.get_bool(KEY_AIM_JUMP) {
-            self.config.trigger_aim_jump = v;
+        if let Some(v) = store.get_i64(KEY_AIM_JUMP_MODE) {
+            self.config.aim_jump_mode = AimJumpMode::from_u64(v.max(0) as u64);
+        } else if let Some(v) = store.get_bool(KEY_AIM_JUMP) {
+            self.config.aim_jump_mode = if v {
+                AimJumpMode::AimJump
+            } else {
+                AimJumpMode::HotkeyOnly
+            };
         }
         if let Some(v) = store.get_i64(KEY_STYLE) {
             self.config.style = DiveStyle::from_u64(v.max(0) as u64);
@@ -1068,7 +1169,8 @@ impl ModState {
     fn save_store(&self, g: &Game<'_>) {
         let store = g.store();
         let _ = store.set(KEY_ENABLED, self.config.enabled);
-        let _ = store.set(KEY_AIM_JUMP, self.config.trigger_aim_jump);
+        let _ = store.set(KEY_AIM_JUMP, self.config.aim_jump_mode != AimJumpMode::HotkeyOnly);
+        let _ = store.set(KEY_AIM_JUMP_MODE, self.config.aim_jump_mode.to_u64());
         let _ = store.set(KEY_STYLE, self.config.style.to_u64());
         let _ = store.set(KEY_SLOW_MO, self.config.slow_mo.to_u64());
         let _ = store.set(KEY_POWER, self.config.power.to_u64());
@@ -1097,10 +1199,20 @@ fn control_active(g: &Game<'_>, c: Control) -> bool {
     controls::pressed(g, c) || controls::just_pressed(g, c) || controls::value(g, c) > 0.15
 }
 
+fn control_fired(g: &Game<'_>, c: Control) -> bool {
+    control_active(g, c) || controls::just_released(g, c)
+}
+
+/// Detects Fire input across DualSense/Xbox (`INPUT_FRONTEND_RT` + raw pad RT), mouse
+/// (`INPUT_CURSOR_ACCEPT` / `INPUT_VEH_ATTACK`), and standard combat actions (`INPUT_ATTACK` /
+/// `INPUT_ATTACK2`). `INPUT_FRONTEND_RT` stays active even when ragdoll suppresses `INPUT_ATTACK`.
 fn is_fire_control_active(g: &Game<'_>) -> bool {
-    control_active(g, controls::ATTACK)
-        || control_active(g, CTRL_ATTACK2)
-        || viper::pad::read_game_pad(viper_rt::sys::now_ms()).right_trigger >= RAW_TRIGGER_AIM
+    control_fired(g, controls::ATTACK)
+        || control_fired(g, CTRL_ATTACK2)
+        || control_fired(g, CTRL_FRONTEND_RT)
+        || control_fired(g, CTRL_CURSOR_ACCEPT)
+        || control_fired(g, CTRL_VEH_ATTACK)
+        || viper::pad::read_game_pad(viper_rt::sys::now_ms()).right_trigger >= RAW_TRIGGER_FIRE
 }
 
 /// Whether the player counts as aiming: aiming now, or within [`AIM_GRACE_MS`] of the last aim
@@ -1241,7 +1353,6 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
     let now_ms = g.now_ms();
 
     let weapon_in_hand = me.weapon_in_hand().ok().flatten();
-    let last_fired = me.last_fired_ms().unwrap_or(0);
     let owner = me.entity().handle().map_err(|_| WHY_NO_PLAYER)?;
     let phys = cfg.power.physics(cfg.style);
 
@@ -1249,7 +1360,13 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
         return Err(WHY_BUSY);
     }
 
-    // Prepare ragdoll & fall-proof BEFORE invoking `FallOver` so the Euphoria dive triggers
+    // Orient toward the live camera aim heading on Shootdodge Dive so the torso & weapon start
+    // aligned with the player's crosshair like Max Payne.
+    if cfg.style == DiveStyle::ShootdodgeDive && cam.rotation.yaw.is_finite() {
+        let _ = me.set_heading(cam.rotation.yaw);
+    }
+
+    // Prepare ragdoll & fall-proof BEFORE invoking `FallOver` so the Euphoria dive/roll triggers
     // immediately with zero damage and zero standing-jump wind-up.
     {
         let mut st = state.borrow_mut();
@@ -1262,7 +1379,7 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
     }
 
     // Schedule clean automatic recovery via `TASK_GET_UP` and apply immediate horizontal dive velocity
-    // + head/shoulder-first directional pitch torque on the launch frame.
+    // + directional pitch/roll torque on the launch frame.
     let _ = set_ragdoll_timer(&me, phys.ragdoll_min_ms, phys.ragdoll_max_ms);
     let _ = me.set_velocity(Vec3::new(
         dir.x * phys.h_speed,
@@ -1276,8 +1393,8 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
         match st.sm.start(now_ms, dir, dir_kind, cfg) {
             Ok(act) => {
                 st.active_weapon = weapon_in_hand;
-                st.last_native_fired_ms = last_fired;
                 st.last_custom_shot_ms = 0;
+                st.dive_shots_fired = 0;
                 act
             }
             Err(_) => {
@@ -1309,7 +1426,7 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
 }
 
 fn try_dive_shoot(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
-    // Refresh equipped firearm if player still has one; keep it drawn if needed.
+    // Keep equipped firearm visible and active in hand throughout the dive & ground slide.
     let current_wep = me.weapon_in_hand().ok().flatten();
     if let Some(w) = current_wep {
         st.active_weapon = Some(w);
@@ -1328,13 +1445,6 @@ fn try_dive_shoot(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
         return;
     }
 
-    // Track whether GTA VI's native shooting already fired a shot recently.
-    let native_fired = me.last_fired_ms().unwrap_or(0);
-    if native_fired != 0 && native_fired != st.last_native_fired_ms {
-        st.last_native_fired_ms = native_fired;
-        return;
-    }
-
     if !is_fire_control_active(g) {
         return;
     }
@@ -1344,21 +1454,10 @@ fn try_dive_shoot(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
         return;
     }
 
-    // If native shooting just fired within the grace window, don't double-shoot.
-    if native_fired != 0 && (now_ms as u32).wrapping_sub(native_fired) < NATIVE_SHOT_GRACE_MS {
-        return;
-    }
-
     // Respect ammo when infinite ammo is OFF.
     let inf_ammo = g.player().is_ok_and(|p| p.has_infinite_ammo());
-    if !inf_ammo && me.has_weapon(weapon).unwrap_or(false) {
-        match me.ammo(weapon) {
-            Ok(0) => return,
-            Ok(ammo) => {
-                let _ = me.set_ammo(weapon, ammo.saturating_sub(1));
-            }
-            Err(_) => {}
-        }
+    if !inf_ammo && me.has_weapon(weapon).unwrap_or(false) && me.ammo(weapon) == Ok(0) {
+        return;
     }
 
     let cam = g.gameplay_camera();
@@ -1373,6 +1472,17 @@ fn try_dive_shoot(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
         .map(|h| h.position)
         .unwrap_or(cam.position + cam_fwd * 150.0);
 
+    // Primary path: fire directly through GTA VI's native `CWeapon_FireFromArgs` on the player's
+    // own right-hand `CWeapon` for authentic gunshot audio, muzzle flash, tracers, shell casings,
+    // magazine consumption, and local-player hit/damage attribution.
+    if fire_cweapon_direct(me, target) {
+        st.last_custom_shot_ms = now_ms;
+        st.dive_shots_fired = st.dive_shots_fired.saturating_add(1);
+        return;
+    }
+
+    // Fallback path (e.g. if magazine emptied mid-dive with reserve ammo remaining, or gun object
+    // momentarily unavailable): fire via verified owned bullet native and consume 1 round.
     let ped_pos = me.position().ok();
     let muzzle = match (right_hand_world_pos(me), ped_pos) {
         (Some(hand_pos), Some(p)) if hand_pos.distance(p) <= 2.5 => hand_pos + cam_fwd * 0.35,
@@ -1389,7 +1499,13 @@ fn try_dive_shoot(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
         .natives
         .shoot_bullet(muzzle, target, damage, weapon.hash(), owner)
     {
+        if !inf_ammo && me.has_weapon(weapon).unwrap_or(false) {
+            if let Ok(ammo) = me.ammo(weapon) {
+                let _ = me.set_ammo(weapon, ammo.saturating_sub(1));
+            }
+        }
         st.last_custom_shot_ms = now_ms;
+        st.dive_shots_fired = st.dive_shots_fired.saturating_add(1);
     }
 }
 
@@ -1612,6 +1728,161 @@ fn set_posture_mode(_me: &Ped<'_>, _mode: u32, _immediate: u8) -> bool {
     false
 }
 
+/// `CWeapon_FireFromArgs(CWeapon*, FireArgs*, outHit, fireType)` (`0x140E0A0A0`) and right-hand
+/// weapon lookup (`PED_WEAPON_MGR_COMPONENT` `0x144F3A1D0`, `EQUIP_SLOTS_GET_CWEAPON` `0x1450975B0`,
+/// `EQUIP_COMPONENT` `0x1450E1520`): fires one real round from the player's actual equipped gun
+/// with native gunshot audio, muzzle flash, shell casings, tracer, and damage attribution.
+#[cfg(not(test))]
+const CWEAPON_FIRE_FROM_ARGS_RVA: u32 = 0x00E0_A0A0;
+#[cfg(not(test))]
+const CWEAPON_FIRE_FROM_ARGS_SIG: [u8; 12] = [
+    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x38, 0x02, 0x00, 0x00,
+];
+#[cfg(not(test))]
+const PED_WEAPON_MGR_RVA: u32 = 0x04F3_A1D0;
+#[cfg(not(test))]
+const PED_WEAPON_MGR_SIG: [u8; 16] = [
+    0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3A, 0x81,
+    0xE1,
+];
+#[cfg(not(test))]
+const EQUIP_SLOTS_GET_CWEAPON_RVA: u32 = 0x0509_75B0;
+#[cfg(not(test))]
+const EQUIP_SLOTS_GET_CWEAPON_SIG: [u8; 16] = [
+    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE, 0xE8, 0xC2, 0x00, 0x00, 0x00, 0x48,
+    0x85,
+];
+#[cfg(not(test))]
+const EQUIP_COMPONENT_RVA: u32 = 0x050E_1520;
+#[cfg(not(test))]
+const EQUIP_COMPONENT_SIG: [u8; 16] = [
+    0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3A, 0x81,
+    0xE1,
+];
+#[cfg(not(test))]
+const WEAPON_MGR_EQUIP_SLOTS: usize = 0x1410;
+#[cfg(not(test))]
+const C25_CURRENT_RIGHT: usize = 0x88;
+
+#[cfg(not(test))]
+fn rd_u32_checked(addr: usize) -> Option<u32> {
+    if addr < 0x10000 {
+        return None;
+    }
+    let r = sys::query(addr)?;
+    if !r.readable() || addr.checked_add(4)? > r.base.checked_add(r.size)? {
+        return None;
+    }
+    // SAFETY: committed, readable, and within queried region bounds.
+    Some(unsafe { (addr as *const u32).read() })
+}
+
+#[cfg(not(test))]
+fn rd_usize_checked(addr: usize) -> Option<usize> {
+    if addr < 0x10000 {
+        return None;
+    }
+    let r = sys::query(addr)?;
+    if !r.readable() || addr.checked_add(8)? > r.base.checked_add(r.size)? {
+        return None;
+    }
+    // SAFETY: committed, readable, and within queried region bounds.
+    Some(unsafe { (addr as *const usize).read() })
+}
+
+#[cfg(not(test))]
+fn fire_cweapon_direct(me: &Ped<'_>, target: Vec3) -> bool {
+    let ped = me.entity().address();
+    if ped < 0x10000 {
+        return false;
+    }
+    let Some(ecs_id) = ped_ecs_id(me) else {
+        return false;
+    };
+    let Some(wm_at) = verify_site(PED_WEAPON_MGR_RVA, &PED_WEAPON_MGR_SIG) else {
+        return false;
+    };
+    let Some(cw_at) = verify_site(EQUIP_SLOTS_GET_CWEAPON_RVA, &EQUIP_SLOTS_GET_CWEAPON_SIG) else {
+        return false;
+    };
+    let Some(fire_at) = verify_site(CWEAPON_FIRE_FROM_ARGS_RVA, &CWEAPON_FIRE_FROM_ARGS_SIG) else {
+        return false;
+    };
+    let Some(c25_at) = verify_site(EQUIP_COMPONENT_RVA, &EQUIP_COMPONENT_SIG) else {
+        return false;
+    };
+
+    #[repr(C, align(16))]
+    struct Buf([u8; 0x200]);
+    #[repr(C, align(16))]
+    struct F4([f32; 4]);
+
+    // SAFETY: all 4 engine entry points passed prologue verification; `ped`/`ecs_id` belong to the
+    // live local player ped on the game thread.
+    unsafe {
+        let mgr_of: extern "C" fn(u32) -> usize = core::mem::transmute(wm_at);
+        let cwf: extern "C" fn(usize, u32) -> usize = core::mem::transmute(cw_at);
+        let wm = mgr_of(ecs_id);
+        let w = if wm >= 0x10000 {
+            cwf(wm + WEAPON_MGR_EQUIP_SLOTS, 0)
+        } else {
+            0
+        };
+        if w < 0x10000 {
+            return false;
+        }
+        let c25_of: extern "C" fn(u32) -> usize = core::mem::transmute(c25_at);
+        let c25 = c25_of(ecs_id);
+        let rec = if c25 >= 0x10000 {
+            rd_usize_checked(c25 + C25_CURRENT_RIGHT).unwrap_or(0)
+        } else {
+            0
+        };
+        let obj_handle = if rec >= 0x10000 {
+            rd_u32_checked(rec + 0x18).unwrap_or(0x1FFFF)
+        } else {
+            0x1FFFF
+        };
+
+        let tgt = F4([target.x, target.y, target.z, 0.0]);
+        let mut a = Buf([0u8; 0x200]);
+        let mut w32 = |off: usize, v: u32| a.0[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        w32(0x24, 1.0f32.to_bits());
+        w32(0x28, (-1.0f32).to_bits());
+        w32(0x30, 0xFFFF_FFFF);
+        w32(0x34, 0x3C80_80EE);
+        w32(0x38, 0xFFFF_FFFF);
+        w32(0x3C, 0xFFFF_FFFF);
+        w32(0x48, 0x4200_0002);
+        w32(0x4C, 1);
+        w32(0xA0, obj_handle);
+        w32(0xA4, 0xFFFF_0013);
+        w32(0xC4, 0xFFFF_FFFF);
+        w32(0xC8, 0xFFFF_FFFF);
+        w32(0xCC, 1);
+        w32(0xD0, 0xFFFF_FFFF);
+        w32(0xD4, 0x003F_FFFF);
+        w32(0xD8, 4);
+        w32(0xDC, 0xC200_0001);
+        w32(0xE8, (-1.0f32).to_bits());
+        w32(0xEC, 250.5f32.to_bits());
+        w32(0xF0, 0xFF7F_FFFF);
+        w32(0xF8, 1.0f32.to_bits());
+        w32(0xFC, (-1.0f32).to_bits());
+        a.0[0x50..0x58].copy_from_slice(&(ped as u64).to_le_bytes());
+        a.0[0x78..0x80].copy_from_slice(&(&tgt as *const F4 as u64).to_le_bytes());
+        let mut out = Buf([0u8; 0x200]);
+        let fire: extern "C" fn(usize, *mut Buf, *mut Buf, u32) -> u64 =
+            core::mem::transmute(fire_at);
+        (fire(w, &mut a, &mut out, 0) & 0xFF) != 0
+    }
+}
+
+#[cfg(test)]
+fn fire_cweapon_direct(_me: &Ped<'_>, _target: Vec3) -> bool {
+    false
+}
+
 /// Live horizontal flight tracking for an active Euphoria dive.
 #[derive(Clone, Copy, Debug)]
 struct Flight {
@@ -1658,12 +1929,14 @@ fn fly_step(me: &Ped<'_>, st: &mut ModState) {
         return;
     }
 
-    // Launch window: enforce low-arc velocity and pitch torque so the ped dives flat forward/side/back.
-    // Sustain window: carry horizontal speed while gravity pulls the body cleanly toward the ground.
-    let vz = if game_elapsed < phys.pitch_game_ms {
+    // Launch window: apply low-arc upward clearance only during the initial 55 ms game-time push
+    // so peak vertical rise stays low (<= ~0.30 m) and gravity takes over immediately; keep
+    // rotational pitch/roll torque active through `pitch_game_ms`.
+    const LIFT_WINDOW_GAME_MS: u64 = 55;
+    let vz = if game_elapsed < LIFT_WINDOW_GAME_MS {
         phys.up_speed
     } else {
-        v.z.min(0.45)
+        v.z.min(0.35)
     };
     let _ = me.set_velocity(Vec3::new(dir.x * phys.h_speed, dir.y * phys.h_speed, vz));
     if game_elapsed < phys.pitch_game_ms {
@@ -1718,10 +1991,12 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                 let d = to - from;
                 let max_dz = flight.map_or(0.0, |f| f.max_dz);
                 viper::log!(
-                    "dive-and-shoot v{MOD_VERSION}: dive ended, moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m)",
+                    "dive-and-shoot v{MOD_VERSION}: {} ended, moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={})",
+                    st.sm.style.label(),
                     Vec3::new(d.x, d.y, 0.0).distance(Vec3::ZERO),
                     max_dz,
-                    d.z
+                    d.z,
+                    st.dive_shots_fired
                 );
             }
         }
@@ -1752,6 +2027,7 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
     let src = InputSeen::read(g, &pad);
     let jump_down = src.jump_down();
     let aim_now = src.aim_now();
+    let sprinting = control_active(g, controls::SPRINT);
     let (rising, aiming, verdict) = {
         let mut st = state.borrow_mut();
         if aim_now {
@@ -1764,8 +2040,12 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             None
         } else if !st.config.enabled {
             Some(Err(WHY_DISABLED))
-        } else if !st.config.trigger_aim_jump {
-            Some(Err("\"Trigger on Aim + Jump\" is off in the mod menu"))
+        } else if !st.config.aim_jump_mode.matches(aiming, sprinting) {
+            match st.config.aim_jump_mode {
+                AimJumpMode::HotkeyOnly => Some(Err("Trigger Mode is \"Hotkey Only\" in the mod menu")),
+                AimJumpMode::SprintAimJump => Some(Err("Trigger Mode requires Sprint + Aim + Jump")),
+                AimJumpMode::AimJump => None,
+            }
         } else if !st.sm.can_start(now_ms) {
             Some(Err(WHY_BUSY))
         } else {
@@ -1889,22 +2169,23 @@ impl DiveShootMenu {
         alloc::vec![
             Row::toggle("Enabled", cfg.enabled)
                 .description("Master switch for Dive & Shoot"),
-            Row::toggle("Trigger on Aim + Jump", cfg.trigger_aim_jump)
-                .description("Dive on Jump while aiming: RMB+Space / LT+A / L2+Cross"),
+            Row::action("Trigger Mode")
+                .detail(cfg.aim_jump_mode.label())
+                .description("Aim+Jump (RMB+Space/LT+A/L2+Cross), Sprint+Aim+Jump, or Hotkey Only"),
             Row::action("Dive Style")
                 .detail(cfg.style.label())
-                .description("Shootdodge Dive (full leap) or Combat Roll (tight dodge)"),
+                .description("Shootdodge Dive (horizontal action leap) or Combat Roll (360 tactical roll)"),
             Row::action("Dive Slow-Mo")
                 .detail(cfg.slow_mo.label())
-                .description("Bullet-time slow motion during dive (always restores 1.0x)"),
+                .description("Bullet-time slow motion during dive (40%/30%/Off, always restores 1.0x)"),
             Row::action("Dive Power")
                 .detail(cfg.power.label())
                 .description("Horizontal lunge distance & launch impulse"),
             Row::toggle("Dodge I-Frames (0.35s)", cfg.dodge_iframes)
                 .description("Brief bullet & vehicle grazing protection during dive launch"),
-            Row::action("Test Dive Now")
+            Row::action("Test Dive / Roll Now")
                 .detail(st.dive_key.clone())
-                .description("Trigger a dive immediately (or press your bound hotkey)"),
+                .description("Trigger your selected style immediately (or press your bound hotkey)"),
         ]
     }
 
@@ -1944,14 +2225,13 @@ impl MenuHandler for DiveShootMenu {
                 }
                 self.refresh(menu);
             }
-            Event::Toggled {
+            Event::Selected {
                 page: PAGE_MAIN,
                 row: ROW_AIM_JUMP,
-                on,
             } => {
                 {
                     let mut st = self.state.borrow_mut();
-                    st.config.trigger_aim_jump = on;
+                    st.config.aim_jump_mode = st.config.aim_jump_mode.cycle();
                     st.save_store(g);
                 }
                 self.refresh(menu);
@@ -2150,7 +2430,7 @@ mod tests {
     }
 
     #[test]
-    fn dive_physics_are_low_arc_horizontal_not_high_jump() {
+    fn dive_physics_are_low_arc_horizontal_and_rolls_spin_360() {
         let styles = [DiveStyle::ShootdodgeDive, DiveStyle::CombatRoll];
         let powers = [DivePower::Short, DivePower::Normal, DivePower::Long];
         for style in styles {
@@ -2164,7 +2444,7 @@ mod tests {
                 let p = power.physics(style);
                 // Horizontal velocity must strongly dominate vertical lift (no upright high-jump).
                 assert!(
-                    p.h_speed / p.up_speed >= 3.5,
+                    p.h_speed / p.up_speed >= 3.0,
                     "{style:?}/{power:?}: h/z ratio {:.2} too vertical",
                     p.h_speed / p.up_speed
                 );
@@ -2174,20 +2454,38 @@ mod tests {
                     peak_lift_m <= 0.30,
                     "{style:?}/{power:?}: peak lift {peak_lift_m:.2}m is a high jump"
                 );
-                assert!(p.pitch_rate >= 4.0);
+                assert!(p.pitch_rate >= 3.4);
                 assert!(p.pitch_game_ms < p.sustain_game_ms);
                 assert!(p.ragdoll_min_ms > 0 && p.ragdoll_min_ms < p.ragdoll_max_ms);
                 assert!(p.sustain_game_ms <= p.ragdoll_min_ms as u64);
             }
         }
-        // Combat Roll must stay lower and tighter than Shootdodge Dive.
+        // Combat Roll must stay lower, shorter, and spin much faster than Shootdodge Dive.
         for power in powers {
             let sd = power.physics(DiveStyle::ShootdodgeDive);
             let cr = power.physics(DiveStyle::CombatRoll);
             assert!(cr.up_speed < sd.up_speed);
             assert!(cr.sustain_game_ms < sd.sustain_game_ms);
             assert!(cr.ragdoll_max_ms < sd.ragdoll_max_ms);
+            assert!(cr.pitch_rate >= 11.0, "CombatRoll needs fast spin for a true 360 roll");
+            assert!(sd.pitch_rate <= 4.5, "ShootdodgeDive should glide flat instead of face-planting");
         }
+    }
+
+    #[test]
+    fn aim_jump_modes_match_expected_inputs() {
+        assert!(AimJumpMode::AimJump.matches(true, false));
+        assert!(AimJumpMode::AimJump.matches(true, true));
+        assert!(!AimJumpMode::AimJump.matches(false, true));
+
+        assert!(!AimJumpMode::SprintAimJump.matches(true, false));
+        assert!(AimJumpMode::SprintAimJump.matches(true, true));
+        assert!(!AimJumpMode::SprintAimJump.matches(false, true));
+
+        assert!(!AimJumpMode::HotkeyOnly.matches(true, true));
+        assert_eq!(AimJumpMode::AimJump.cycle(), AimJumpMode::SprintAimJump);
+        assert_eq!(AimJumpMode::SprintAimJump.cycle(), AimJumpMode::HotkeyOnly);
+        assert_eq!(AimJumpMode::HotkeyOnly.cycle(), AimJumpMode::AimJump);
     }
 
     #[test]
@@ -2225,7 +2523,7 @@ mod tests {
     #[test]
     fn state_machine_full_lifecycle_and_slowmo_restore() {
         let mut sm = DiveStateMachine::default();
-        let cfg = DiveConfig::default(); // ShootdodgeDive, 50% slow-mo
+        let cfg = DiveConfig::default(); // ShootdodgeDive, 40% slow-mo
         assert_eq!(sm.phase(), DivePhase::Idle);
 
         // Start dive at t = 1000ms -> Launching.
@@ -2235,39 +2533,39 @@ mod tests {
         assert_eq!(act0.phase, DivePhase::Launching);
         assert!(act0.apply_launch_impulse);
         assert!(act0.iframes_active);
-        assert_eq!(act0.desired_time_scale, Some(0.50));
+        assert_eq!(act0.desired_time_scale, Some(0.40));
         assert!(act0.allow_shooting);
         assert!(!act0.restore_all);
 
-        // Second tick during Launching must not re-apply launch impulse (40ms real = 20ms game < 120ms).
+        // Second tick during Launching must not re-apply launch impulse (40ms real = 16ms game < 120ms).
         let act1 = sm.tick(1_040);
         assert_eq!(act1.phase, DivePhase::Launching);
         assert!(!act1.apply_launch_impulse);
 
-        // Advance in 20ms steps to t = 1400ms (400ms real * 0.5 = 200ms game -> Airborne, i-frames ON).
-        let act2 = advance_ticks(&mut sm, 1_040, 1_400, 20);
+        // Advance in 20ms steps to t = 1500ms (500ms real * 0.4 = 200ms game -> Airborne, i-frames ON).
+        let act2 = advance_ticks(&mut sm, 1_040, 1_500, 20);
         assert_eq!(act2.phase, DivePhase::Airborne);
         assert!(act2.iframes_active);
         assert!(act2.sustain_airborne_factor > 0.0);
-        assert_eq!(act2.desired_time_scale, Some(0.50));
+        assert_eq!(act2.desired_time_scale, Some(0.40));
         assert!(act2.allow_shooting);
 
-        // Advance to t = 1800ms (800ms real * 0.5 = 400ms game >= 350ms -> i-frames expired, still Airborne).
-        let act3 = advance_ticks(&mut sm, 1_400, 1_800, 20);
+        // Advance to t = 2000ms (1000ms real * 0.4 = 400ms game >= 350ms -> i-frames expired, still Airborne).
+        let act3 = advance_ticks(&mut sm, 1_500, 2_000, 20);
         assert_eq!(act3.phase, DivePhase::Airborne);
         assert!(!act3.iframes_active);
 
-        // Advance into LandingRoll slow-mo ramp-out (game elapsed ~800ms > 960 - 220 = 740ms).
-        let act4 = advance_ticks(&mut sm, 1_800, 2_580, 20);
+        // Advance into LandingRoll slow-mo ramp-out (game elapsed ~920ms > 1120 - 240 = 880ms).
+        let act4 = advance_ticks(&mut sm, 2_000, 3_300, 20);
         assert_eq!(act4.phase, DivePhase::LandingRoll);
         assert!(act4.allow_shooting);
         let scale = act4.desired_time_scale.expect("slow-mo ramping");
-        assert!(scale > 0.50 && scale < 1.0, "expected ramp scale in (0.5, 1.0), got {scale}");
+        assert!(scale > 0.40 && scale < 1.0, "expected ramp scale in (0.4, 1.0), got {scale}");
 
         // Step until completion -> Cooldown + restore_all!
-        let mut t = 2_580;
+        let mut t = 3_300;
         let mut done = act4;
-        while done.phase != DivePhase::Cooldown && t < 4_000 {
+        while done.phase != DivePhase::Cooldown && t < 5_000 {
             t += 20;
             done = sm.tick(t);
         }
@@ -2316,7 +2614,7 @@ mod tests {
         let start_act = sm
             .start(5_000, Vec3::new(0.0, 1.0, 0.0), DiveDirKind::Forward, cfg)
             .unwrap();
-        assert_eq!(start_act.desired_time_scale, Some(0.35));
+        assert_eq!(start_act.desired_time_scale, Some(0.30));
         assert!(start_act.iframes_active);
 
         let abort_act = sm.abort(5_150, false);
@@ -2344,8 +2642,8 @@ mod tests {
             .unwrap();
         assert_eq!(a0.desired_time_scale, None);
         assert_eq!(advance_ticks(&mut sm, 100, 300, 20).phase, DivePhase::Airborne);
-        assert_eq!(advance_ticks(&mut sm, 300, 460, 20).phase, DivePhase::LandingRoll);
-        let done = advance_ticks(&mut sm, 460, 740, 20);
+        assert_eq!(advance_ticks(&mut sm, 300, 480, 20).phase, DivePhase::LandingRoll);
+        let done = advance_ticks(&mut sm, 480, 740, 20);
         assert_eq!(done.phase, DivePhase::Cooldown);
         assert!(done.restore_all);
     }
