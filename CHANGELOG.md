@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.17
+
+- **New: True 360-Degree Max Payne 3 Upper-Body, Arm & Weapon Aim Tracking (Yaw + Pitch)!**
+  - During both **Shootdodge Dive** and **Prone Ground Shooting / Crawling**, your upper spine (`SKEL_Spine1..5`), head, both arms/hands, and equipped weapon (`PH_R_Hand`) now continuously point directly at your live 3D camera crosshair in all 360 degrees — including aiming straight **backward (`180°`)**, sideways (`±90°`), and up/down (`pitch`)!
+  - **Natural Max Payne 3 Body Roll-Over**: as you sweep your crosshair behind you, your lower body smoothly rolls between belly-down (aiming forward), side-lying (aiming sideways), and supine on your back (aiming backward over your legs) — zero helicopter-spinning legs and zero Exorcist spine twisting.
+  - **3-Tier Rigid Joint-Pivot Kinematics**: distributes upper-body aim cleanly across `SKEL_Spine1` (25%), `SKEL_Spine3` (30%), and `SKEL_Spine4+` / neck / head / both clavicles / both arms / hands / `PH_R_Hand` (45%) using GTA VI's exact primary + sub-skeleton parent hierarchy (`crSkeleton_GetParentBoneIdx`), keeping two-handed weapon grips, shoulder joints, and bone lengths 100% invariant while preserving the `v0.1.16` `SecMotion` cloth fix.
+
 ## v0.1.16
 
 - **Fixed: T-shirt, sleeves, and camo shorts no longer float vertically or stretch ("vertical tent / rabbit ears" artifact) during Combat Roll, Shootdodge Dive, or Prone Crawling!**

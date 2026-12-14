@@ -1569,6 +1569,7 @@ struct ModState {
     dive_pose_stage: u8,
     dive_crawl_m: f32,
     last_crawl_ms: u64,
+    last_aim_update_ms: u64,
     cached_weapon_cadence: (u32, u64, i32),
     /// The dive key as the player reads it (their binding, else the default).
     dive_key: String,
@@ -1610,6 +1611,7 @@ impl ModState {
             dive_pose_stage: 0,
             dive_crawl_m: 0.0,
             last_crawl_ms: 0,
+            last_aim_update_ms: 0,
             cached_weapon_cadence: (0, 175, 45),
             dive_key: String::from(DEFAULT_KEY_DIVE_SHOOT),
             dive_start_pos: None,
@@ -1941,6 +1943,7 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
                 st.dive_pose_stage = 0;
                 st.dive_crawl_m = 0.0;
                 st.last_crawl_ms = now_ms;
+                st.last_aim_update_ms = now_ms;
                 st.last_engine = engine_tag;
                 st.last_roll_stats = (0, 0.0);
                 act
@@ -2643,17 +2646,27 @@ fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
         return;
     }
 
-    // Confident Max Payne 3 Shootdodge Dive -> Prone Ground Shooting -> Smooth Stand-Up!
-    roll_anim::refresh_target_skeleton(me);
+    // Confident Max Payne 3 Shootdodge Dive -> 360-degree Prone Ground Shooting -> Smooth Stand-Up!
+    // Lower body stays cleanly anchored to the dive line (smoothly rolling belly <-> side <-> supine
+    // on your back when aiming behind you), while the upper spine, head, both arms, and weapon bone
+    // (`PH_R_Hand`) continuously track the live 3D camera crosshair (360-degree yaw + pitch)!
     let phase = st.sm.phase();
     let cam = g.gameplay_camera();
+    let aim_dt_s = now_ms.saturating_sub(st.last_aim_update_ms).clamp(8, 80) as f32 * 0.001;
+    st.last_aim_update_ms = now_ms;
 
-    // Smoothly track camera aim yaw in mid-air AND 360-degree prone ground shooting!
-    if matches!(
-        phase,
-        DivePhase::Launching | DivePhase::Airborne | DivePhase::ProneShooting
-    ) && cam.rotation.yaw.is_finite()
-    {
+    let cam_fwd = camera::direction(cam.rotation);
+    let ped_basis = me.basis().unwrap_or([
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    ]);
+    let aim_local = roll_anim::world_dir_to_local(cam_fwd, ped_basis);
+    roll_anim::update_shootdodge_aim(me, aim_local, aim_dt_s);
+
+    // During StandUp (as the rigid body pitch smoothly eases back to 0 deg), align entity heading
+    // toward the live camera yaw so the player stands right up facing their target.
+    if phase == DivePhase::StandUp && cam.rotation.yaw.is_finite() {
         let cur_yaw = me.heading().unwrap_or(cam.rotation.yaw);
         let next_yaw = smooth_heading_toward(cur_yaw, cam.rotation.yaw, MAX_HEADING_STEP_RAD);
         let _ = me.set_heading(next_yaw);
@@ -2867,12 +2880,20 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                 let d = to - from;
                 let max_dz = flight.map_or(0.0, |f| f.max_dz);
                 let (secmo_ok, secmo_zeroed, secmo_orig_w, secmo_norm) = roll_anim::secmo_stats();
+                let (aim_frames, aim_max_deg, t1_cnt, t2_cnt, t3_cnt, ph_r_tier) =
+                    roll_anim::aim_stats();
                 viper::log!(
-                    "dive-and-shoot v{MOD_VERSION}: {} ended (engine={}, pose_frames={}, peak_deg={:.1}, prone_ms={}, crawl={:.2}m, secmo={}[zeroed={} orig_w={} norm={}]), moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={} [air={} ground={} cw={} fb={} att={}], max_rt={:.2}, dis_atk={:.2}, fire_src={}, wep={:#x})",
+                    "dive-and-shoot v{MOD_VERSION}: {} ended (engine={}, pose_frames={}, peak_deg={:.1}, aim_frames={}, aim_max_deg={:.1}, tiers={}/{}/{} phR={}, prone_ms={}, crawl={:.2}m, secmo={}[zeroed={} orig_w={} norm={}]), moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={} [air={} ground={} cw={} fb={} att={}], max_rt={:.2}, dis_atk={:.2}, fire_src={}, wep={:#x})",
                     st.sm.style.label(),
                     st.last_engine,
                     st.last_roll_stats.0,
                     st.last_roll_stats.1,
+                    aim_frames,
+                    aim_max_deg,
+                    t1_cnt,
+                    t2_cnt,
+                    t3_cnt,
+                    ph_r_tier,
                     st.sm.prone_hold_ms(),
                     st.dive_crawl_m,
                     if secmo_ok { "on" } else { "off" },
@@ -4085,6 +4106,191 @@ mod tests {
         assert_eq!(count, 32);
         for f in flags {
             assert_eq!(f, 0);
+        }
+    }
+
+    #[test]
+    fn shootdodge_360_upper_body_aim_tracks_forward_sideways_backward_and_pitch() {
+        use viper::facial::{quat_rotate_vec3, TransformV};
+        use viper_rt::layout::game::native_mesh as nm;
+
+        // Verify `atan2_f32` and `acos_f32` accuracy across all quadrants.
+        for deg in (-180..=180).step_by(15) {
+            let rad = (deg as f32).to_radians();
+            let got = roll_anim::atan2_f32(rad.sin(), rad.cos());
+            let err = roll_anim::wrap_pi(got - rad).abs();
+            assert!(err < 1e-4, "atan2 error {err} at {deg} deg");
+        }
+        for i in -10..=10 {
+            let x = i as f32 * 0.1;
+            let err = (roll_anim::acos_f32(x) - x.acos()).abs();
+            assert!(err < 1e-4, "acos error {err} at {x}");
+        }
+
+        // Verify body roll-over is 0 at launch (aiming forward +Y) for ALL 4 dive directions.
+        let dives = [
+            ("Forward", roll_anim::local_axis_for_cardinal(0.0, 1.0)),
+            ("Right", roll_anim::local_axis_for_cardinal(1.0, 0.0)),
+            ("Left", roll_anim::local_axis_for_cardinal(-1.0, 0.0)),
+            ("Backward", roll_anim::local_axis_for_cardinal(0.0, -1.0)),
+        ];
+        for (name, axis) in dives {
+            let r0 = roll_anim::compute_target_body_roll_rad(axis, [0.0, 1.0, 0.0]);
+            assert!(
+                r0.abs() < 1e-3,
+                "{name} dive must start with 0 body roll when aiming forward, got {r0}"
+            );
+        }
+        // Forward dive aiming backward (180 deg) must roll onto back (|roll| == pi).
+        let back_roll = roll_anim::compute_target_body_roll_rad(
+            roll_anim::local_axis_for_cardinal(0.0, 1.0),
+            [0.0, -1.0, 0.0],
+        );
+        assert!(
+            (back_roll.abs() - core::f32::consts::PI).abs() < 1e-3,
+            "Forward dive aiming backward should roll supine (+-pi), got {back_roll}"
+        );
+
+        // Synthetic 11-bone humanoid skeleton:
+        // 0:Pelvis(t0), 1:L_Foot(t0), 2:R_Foot(t0),
+        // 3:Spine1(t1), 4:Spine2(t1), 5:Spine3(t2),
+        // 6:Spine4(t3), 7:Head(t3), 8:L_Hand(t3), 9:R_Hand(t3), 10:PH_R_Hand(t3)
+        const N: usize = 11;
+        let tiers: [u8; N] = [0, 0, 0, 1, 1, 2, 3, 3, 3, 3, 3];
+        let rest_pos: [[f32; 3]; N] = [
+            [0.0, 0.0, 0.045],   // Pelvis
+            [-0.12, 0.0, -0.88], // L_Foot
+            [0.12, 0.0, -0.88],  // R_Foot
+            [0.0, 0.0, 0.16],    // Spine1
+            [0.0, 0.0, 0.28],    // Spine2
+            [0.0, 0.0, 0.40],    // Spine3
+            [0.0, 0.0, 0.50],    // Spine4
+            [0.0, 0.02, 0.68],   // Head
+            [-0.08, 0.48, 0.46], // L_Hand (two-handed grip)
+            [0.06, 0.52, 0.46],  // R_Hand
+            [0.06, 0.64, 0.47],  // PH_R_Hand (weapon attach)
+        ];
+        let dist = |a: [f32; 4], b: [f32; 4]| -> f32 {
+            let dx = a[0] - b[0];
+            let dy = a[1] - b[1];
+            let dz = a[2] - b[2];
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        };
+
+        let sample = roll_anim::RigidPoseSample {
+            angle_rad: SHOOTDODGE_PRONE_ANGLE_RAD,
+            drop_z: SHOOTDODGE_PRONE_DROP_Z,
+        };
+        let aim_cases: [(&str, [f32; 3]); 6] = [
+            ("Forward 0", [0.0, 1.0, 0.0]),
+            ("Right -90", [1.0, 0.0, 0.0]),
+            ("Left +90", [-1.0, 0.0, 0.0]),
+            ("Backward 180", [0.0, -1.0, 0.0]),
+            ("Back-Up +30", [0.0, -0.866_025_4, 0.5]),
+            ("Fwd-Down -25", [0.0, 0.906_307_8, -0.422_618_26]),
+        ];
+
+        let mut raw = vec![0u8; (2 * N + 2) * nm::TRANSFORM_V_SIZE];
+        let obj_base = (N + 1) * nm::TRANSFORM_V_SIZE;
+        let read_obj = |buf: &[u8], slot: usize| -> TransformV {
+            unsafe {
+                core::ptr::read_unaligned(
+                    buf.as_ptr().add(obj_base + slot * nm::TRANSFORM_V_SIZE) as *const TransformV,
+                )
+            }
+        };
+
+        let grip_d0 = {
+            let a = [rest_pos[8][0], rest_pos[8][1], rest_pos[8][2], 0.0];
+            let b = [rest_pos[9][0], rest_pos[9][1], rest_pos[9][2], 0.0];
+            dist(a, b)
+        };
+        let wep_d0 = {
+            let a = [rest_pos[9][0], rest_pos[9][1], rest_pos[9][2], 0.0];
+            let b = [rest_pos[10][0], rest_pos[10][1], rest_pos[10][2], 0.0];
+            dist(a, b)
+        };
+        let leg_d0 = {
+            let a = [rest_pos[0][0], rest_pos[0][1], rest_pos[0][2], 0.0];
+            let b = [rest_pos[1][0], rest_pos[1][1], rest_pos[1][2], 0.0];
+            dist(a, b)
+        };
+
+        for (dive_name, axis) in dives {
+            for (aim_name, aim_dir) in aim_cases {
+                for slot in 0..N {
+                    let xf = TransformV {
+                        rot: [0.0, 0.0, 0.0, 1.0],
+                        trans: [rest_pos[slot][0], rest_pos[slot][1], rest_pos[slot][2], 0.0],
+                        scale: [1.0, 1.0, 1.0, 0.0],
+                    };
+                    unsafe {
+                        core::ptr::write_unaligned(
+                            raw.as_mut_ptr().add(obj_base + slot * nm::TRANSFORM_V_SIZE)
+                                as *mut TransformV,
+                            xf,
+                        );
+                    }
+                }
+                let roll = roll_anim::compute_target_body_roll_rad(axis, aim_dir);
+                let (ok, _) = unsafe {
+                    roll_anim::apply_shootdodge_aim_pose_to_buffer(
+                        raw.as_mut_ptr() as usize,
+                        N,
+                        axis,
+                        sample,
+                        roll,
+                        0.0,
+                        aim_dir,
+                        &tiers,
+                        3,
+                        5,
+                        6,
+                    )
+                };
+                assert!(ok, "{dive_name} + {aim_name} failed to apply");
+
+                // 1. Weapon bone (`PH_R_Hand`) forward vector must align DEAD-ON with `aim_dir`!
+                let ph_r = read_obj(&raw, 10);
+                let gun_fwd = quat_rotate_vec3(ph_r.rot, [0.0, 1.0, 0.0]);
+                let dot = gun_fwd[0] * aim_dir[0]
+                    + gun_fwd[1] * aim_dir[1]
+                    + gun_fwd[2] * aim_dir[2];
+                assert!(
+                    dot > 0.999,
+                    "{dive_name} + {aim_name}: gun_fwd={gun_fwd:?} missed aim_dir={aim_dir:?} (dot={dot})"
+                );
+
+                // 2. Two-handed grip, weapon attachment, and leg bone lengths stay 100% invariant!
+                let l_hand = read_obj(&raw, 8);
+                let r_hand = read_obj(&raw, 9);
+                let pelvis = read_obj(&raw, 0);
+                let l_foot = read_obj(&raw, 1);
+                assert!((dist(l_hand.trans, r_hand.trans) - grip_d0).abs() < 1e-5);
+                assert!((dist(r_hand.trans, ph_r.trans) - wep_d0).abs() < 1e-5);
+                assert!((dist(pelvis.trans, l_foot.trans) - leg_d0).abs() < 1e-5);
+
+                // 3. Exact joint continuity between tiers at Spine1, Spine3, Spine4!
+                let (xfs, _) = roll_anim::compute_shootdodge_tier_xforms(
+                    axis,
+                    sample,
+                    roll,
+                    0.0,
+                    aim_dir,
+                    rest_pos[3],
+                    rest_pos[5],
+                    rest_pos[6],
+                );
+                for (tier, jpos) in [(1usize, rest_pos[3]), (2, rest_pos[5]), (3, rest_pos[6])] {
+                    let a = xfs[tier - 1].apply_point(jpos);
+                    let b = xfs[tier].apply_point(jpos);
+                    let gap = ((a[0] - b[0]).powi(2)
+                        + (a[1] - b[1]).powi(2)
+                        + (a[2] - b[2]).powi(2))
+                    .sqrt();
+                    assert!(gap < 1e-5, "{dive_name} + {aim_name}: tier {tier} joint gap {gap}");
+                }
+            }
         }
     }
 }
