@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.1.18
+
+- **Fixed: Lucia's (and every player ped's) simulated strand-hair bun / ponytail now stays 100% attached to her head during Dive, Prone, and Combat Roll!**
+  - Root cause: GTA VI's GPU strand-hair physics simulation (`CHairManager_SubmitBatch` -> `CHairManager_UpdateInstanceFlags` `0x02BD_3820`) feeds guide/collision bone poses from the unrotated `MotionTree` (`crFrame`) into `CHairSim`, causing simulated hair grooms (like Lucia's high bun) to float rigidly at standing head height while her body dives or rolls below.
+  - Added a surgical, player-scoped call-site hook at `0x02BD_48B3` (`CHairManager_SubmitBatch -> CHairManager_UpdateInstanceFlags`) that zeroes GTA VI's built-in per-instance hair simulation weight (`v186`) ONLY for the local player's `crSkeleton*` while a Dive, Prone, Stand-Up, or Combat Roll is active.
+  - Lucia's hair bun and all strand grooms now route cleanly through GTA VI's own native rigid GPU skinning fallback (`crSkeleton::m_Object`), staying 100% locked to her rotated head with zero floating or detachment, every NPC's hair physics stays untouched, and full live strand-hair physics seamlessly re-initializes the instant she stands back up.
+- **Silky-Smooth Dive & Combat Roll Transitions + Athletic Tucked Roll!**
+  - **Athletic Tucked Combat Roll**: upgraded Combat Roll from a rigid upright plank into a fluid 8-tier tucked shoulder roll — knees fold tightly toward the chest (`L/R_Thigh` + `L/R_Calf`), upper spine curls smoothly into the roll (`Spine1/3/4`), and every bone length & joint stays invariant to `< 1e-5 m` (zero stretching or morphing) across all 4 roll directions.
+  - **C2 Quintic `smootherstep` Curves & Full-FPS Render Smoothing**: upgraded roll, dive takeoff (`220 ms`), touchdown settle (`220 ms`), and stand-up (`380 ms`) blends to C2 quintic easing (zero velocity & acceleration snaps at phase boundaries), removed the `40 ms` roll extrapolation freeze stutter, and moved upper-body 360° aim, body roll-over, and crawl sway smoothing into the full-FPS `crSkeleton_UpdateObjects` hook (deduplicated per millisecond across render/shadow passes).
+  - **Smooth Velocity Envelope & Natural Leg Posture**: added soft C2 horizontal speed ramp-in/ease-out for dives and rolls, blended crouch entry (`immediate = 0`) on Combat Roll, and a subtle athletic knee bend during Shootdodge Dive & Prone while keeping `v0.1.17`'s 360° Max Payne 3 aim tracking and `v0.1.16`'s `SecMotion` garment cloth fix 100% intact.
+
 ## v0.1.17
 
 - **New: True 360-Degree Max Payne 3 Upper-Body, Arm & Weapon Aim Tracking (Yaw + Pitch)!**

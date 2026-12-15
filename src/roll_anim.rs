@@ -61,6 +61,27 @@ const SECMO_COMP_BBOX_MAX_OFF: usize = 0x1A0;
 const SECMO_MAX_HANDLES: usize = 32;
 const SECMO_MAX_GARMENTS_PER_ITEM: usize = 256;
 
+/// Verified GTA VI 1.0.2.1 strand-hair groom simulation flag hook (`CHairManager_SubmitBatch` ->
+/// `CHairManager_UpdateInstanceFlags`):
+/// - `CHairManager_SubmitBatch` (`0x02BD_4010`) calls `CHairManager_UpdateInstanceFlags`
+///   (`0x02BD_3820`) at its sole call site `0x02BD_48B3` (`E8 68 EF FF FF`) with:
+///   - `rcx`: `CHairInstance*`
+///   - `rdx`: stack-local `&v184` whose byte `+6` (`v186`) is GTA VI's native per-instance hair
+///     simulation weight (`0` = rigid GPU skinning from `crSkeleton::m_Object`, `255` = full GPU
+///     strand physics simulation).
+///   - `r8`: `&batch` (`&v166` from `CPedDrawHandler_SubmitHairGroomsToDrawList`) whose `+0x220`
+///     (`v168[30]`) holds the ped's `crSkeleton*`.
+/// - During Combat Roll / Shootdodge / Prone / StandUp, zeroing `*(u8*)(rdx + 6)` ONLY when
+///   `*(usize*)(r8 + 0x220) == TARGET_SKEL` routes Lucia's (and any player ped's) simulated strand
+///   hair grooms (buns, ponytails, long hair) through GTA VI's own native rigid-skinning fallback.
+///   All hair strands stay 100% attached to the rotated head (`crSkeleton::m_Object`), zero floating
+///   or detached hair clumps, and full strand hair physics cleanly re-initializes the instant the
+///   player stands back up (`MODE == MODE_INACTIVE`).
+const HAIR_UPDATE_FLAGS_CALL_RVA: u32 = 0x02BD_48B3;
+const HAIR_UPDATE_FLAGS_TARGET_RVA: u32 = 0x02BD_3820;
+const HAIR_BATCH_SKEL_OFF: usize = 0x220;
+const HAIR_FLAGS_SIM_WEIGHT_OFF: usize = 6;
+
 const MAX_ACTIVE_BONES: usize = 4096;
 /// `crSkeleton` global parent-index table pointer for sub-skeletons (`0x144DA5A5A: add rcx, 0x198`).
 const SKEL_SUB_PARENTS_OFF: usize = 0x198;
@@ -74,8 +95,18 @@ const MAX_HIERARCHY_DEPTH: usize = 64;
 const INVALID_SLOT: u16 = u16::MAX;
 /// Reference lay-down angle (rad) where upper-body aim & body-roll reach 100% blend weight.
 const POSE_FULL_ANGLE_RAD: f32 = 1.35;
-/// Maximum angular step speed (rad/s) for smooth belly <-> side <-> supine body roll-over.
-const BODY_ROLL_SPEED_RAD_S: f32 = 9.5;
+/// Frame-rate-independent exponential smoothing rates (1/s) run inside `skel_update_hook`.
+const AIM_SMOOTH_RATE_S: f32 = 18.0;
+const BODY_ROLL_SMOOTH_RATE_S: f32 = 10.5;
+const CRAWL_SWAY_SMOOTH_RATE_S: f32 = 14.0;
+/// Athletic tucked Combat Roll peak limb articulation angles (rad, multiplied by C2 `sin(pi*s)^2`).
+const ROLL_SPINE1_CURL_RAD: f32 = 0.16; // ~9 deg
+const ROLL_SPINE3_CURL_RAD: f32 = 0.18; // ~10 deg
+const ROLL_SPINE4_CURL_RAD: f32 = 0.19; // ~11 deg (total ~30 deg shoulder tuck)
+const ROLL_THIGH_TUCK_RAD: f32 = 1.00; // ~57 deg hip flexion (knees pulled tightly toward chest)
+const ROLL_KNEE_TUCK_RAD: f32 = 1.60; // ~92 deg knee flexion (heels tucked cleanly back)
+/// Gentle athletic knee bend (rad, ~18 deg) during Shootdodge Dive & Prone so legs stay natural.
+const SHOOTDODGE_KNEE_FLEX_RAD: f32 = 0.31;
 /// Upper-body hierarchical aim distribution across Spine1 (25%), Spine3 (30%), Spine4+Arms+Head (45%).
 const TIER1_WEIGHT: f32 = 0.25;
 const TIER2_WEIGHT: f32 = 0.30;
@@ -85,8 +116,8 @@ const AIM_MAX_DELTA_RAD: f32 = 2.25;
 
 /// Pelvis-centered pivot height in RAGE9 object space (m).
 const ROLL_PIVOT_Z: f32 = 0.045;
-/// Peak downward tuck toward the ground mid-roll (m), easing `0 -> -0.30 -> 0`.
-const ROLL_TUCK_DROP_Z: f32 = 0.30;
+/// Peak downward tuck toward the ground mid-roll (m), easing C2 `0 -> -0.34 -> 0`.
+const ROLL_TUCK_DROP_Z: f32 = 0.34;
 
 const MODE_INACTIVE: u8 = 0;
 const MODE_COMBAT_ROLL: u8 = 1;
@@ -95,12 +126,15 @@ const MODE_SHOOTDODGE_POSE: u8 = 2;
 static ORIG_SKEL_UPDATE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SECMO_FOREACH: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SECMO_SET_WEIGHT: AtomicUsize = AtomicUsize::new(0);
+static ORIG_HAIR_UPDATE_FLAGS: AtomicUsize = AtomicUsize::new(0);
 static INSTALL_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static SECMO_INSTALLED: AtomicBool = AtomicBool::new(false);
+static HAIR_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 static MODE: AtomicU8 = AtomicU8::new(MODE_INACTIVE);
 static TARGET_SKEL: AtomicUsize = AtomicUsize::new(0);
+static LAST_PLAYER_SKEL: AtomicUsize = AtomicUsize::new(0);
 static TARGET_PED: AtomicUsize = AtomicUsize::new(0);
 static AXIS_LOCAL_BITS: [AtomicU32; 3] = [
     AtomicU32::new(0),
@@ -112,6 +146,7 @@ static AXIS_LOCAL_BITS: [AtomicU32; 3] = [
 static ANCHOR_PROGRESS_BITS: AtomicU32 = AtomicU32::new(0);
 static ANCHOR_REAL_MS: AtomicU64 = AtomicU64::new(0);
 static RATE_PER_MS_BITS: AtomicU32 = AtomicU32::new(0);
+static ROLL_RENDERED_PROGRESS_BITS: AtomicU32 = AtomicU32::new(0);
 
 // Shootdodge / Prone / StandUp mode (`MODE_SHOOTDODGE_POSE`) smooth interpolation state.
 static POSE_START_ANGLE_BITS: AtomicU32 = AtomicU32::new(0);
@@ -120,24 +155,44 @@ static POSE_START_DROP_BITS: AtomicU32 = AtomicU32::new(0);
 static POSE_TARGET_DROP_BITS: AtomicU32 = AtomicU32::new(0);
 static POSE_START_MS: AtomicU64 = AtomicU64::new(0);
 static POSE_DUR_MS: AtomicU64 = AtomicU64::new(100);
-/// Subtle rigid-body lateral crawl sway (rad, capped to `±0.05 rad`) while crawling prone.
+/// Target & per-frame smoothed rigid-body lateral crawl sway (rad) while crawling prone.
+static CRAWL_SWAY_TARGET_BITS: AtomicU32 = AtomicU32::new(0);
 static CRAWL_SWAY_BITS: AtomicU32 = AtomicU32::new(0);
-/// Live 3D camera aim direction in entity-local `[right, fwd, up]` space for 360-deg Shootdodge/Prone aim.
+/// Target 3D camera aim direction (written on mod tick) & render-FPS smoothed aim direction.
+static AIM_TARGET_LOCAL_BITS: [AtomicU32; 3] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0x3F80_0000), // +1.0f32 (+Y forward)
+    AtomicU32::new(0),
+];
 static AIM_DIR_LOCAL_BITS: [AtomicU32; 3] = [
     AtomicU32::new(0),
     AtomicU32::new(0x3F80_0000), // +1.0f32 (+Y forward)
     AtomicU32::new(0),
 ];
-/// Smoothed body roll-over angle (rad) around the horizontal spine axis (belly <-> side <-> supine).
+/// Target & render-FPS smoothed body roll-over angle (rad) around the horizontal spine axis.
+static BODY_ROLL_TARGET_BITS: AtomicU32 = AtomicU32::new(0);
 static BODY_ROLL_RAD_BITS: AtomicU32 = AtomicU32::new(0);
+/// Last millisecond at which per-frame exponential smoothing advanced (dedupes multi-pass calls).
+static LAST_SMOOTH_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Lock-free upper-body tier classification cache (`0 = lower/pelvis`, `1 = Spine1..2`,
-/// `2 = Spine3`, `3 = Spine4..5 + Neck + Head + Both Arms + Hands + PH_R_Hand/Weapon`).
+/// Lock-free body tier classification cache:
+/// - `0` = Pelvis / root / other lower
+/// - `1` = Spine1..2
+/// - `2` = Spine3
+/// - `3` = Spine4..5 + Neck + Head + Both Arms + Hands + PH_R_Hand/Weapon + Hair bones
+/// - `4` = Left Thigh (+ thigh children, excluding calf)
+/// - `5` = Left Calf (+ Left Foot / Toes)
+/// - `6` = Right Thigh (+ thigh children, excluding calf)
+/// - `7` = Right Calf (+ Right Foot / Toes)
 static UPPER_CACHE_SKEL: AtomicUsize = AtomicUsize::new(0);
 static UPPER_CACHE_ACTIVE: AtomicU32 = AtomicU32::new(0);
 static SPINE1_SLOT: AtomicU16 = AtomicU16::new(INVALID_SLOT);
 static SPINE3_SLOT: AtomicU16 = AtomicU16::new(INVALID_SLOT);
 static SPINE4_SLOT: AtomicU16 = AtomicU16::new(INVALID_SLOT);
+static L_THIGH_SLOT: AtomicU16 = AtomicU16::new(INVALID_SLOT);
+static L_CALF_SLOT: AtomicU16 = AtomicU16::new(INVALID_SLOT);
+static R_THIGH_SLOT: AtomicU16 = AtomicU16::new(INVALID_SLOT);
+static R_CALF_SLOT: AtomicU16 = AtomicU16::new(INVALID_SLOT);
 static TIER_MASK: [AtomicU8; MAX_ACTIVE_BONES] = [const { AtomicU8::new(0) }; MAX_ACTIVE_BONES];
 
 /// Telemetry counters for diagnostics & headless live verification.
@@ -149,6 +204,9 @@ static TIER_SUMMARY_PACKED: AtomicU32 = AtomicU32::new(0);
 static SECMO_ZEROED_GARMENTS: AtomicU64 = AtomicU64::new(0);
 static SECMO_MAX_ORIG_WEIGHT_BYTE: AtomicU8 = AtomicU8::new(0);
 static SECMO_NORMAL_PLAYER_CALLS: AtomicU64 = AtomicU64::new(0);
+static HAIR_ZEROED_CALLS: AtomicU64 = AtomicU64::new(0);
+static HAIR_MAX_ORIG_WEIGHT_BYTE: AtomicU8 = AtomicU8::new(0);
+static HAIR_NORMAL_PLAYER_CALLS: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // Pure `no_std` trig, quaternion & rigid-body pose math
@@ -198,10 +256,85 @@ fn sin_cos_f32(mut x: f32) -> (f32, f32) {
     (s, c)
 }
 
+/// C2-continuous quintic easing (`6u^5 - 15u^4 + 10u^3`): zero velocity AND zero acceleration at
+/// both `u = 0` and `u = 1` for silky-smooth dive takeoffs, landings, stand-ups, and rolls.
 #[inline]
-pub fn smoothstep(t: f32) -> f32 {
-    let u = t.clamp(0.0, 1.0);
-    u * u * (3.0 - 2.0 * u)
+pub fn smootherstep(t: f32) -> f32 {
+    let u = if t.is_finite() { t.clamp(0.0, 1.0) } else { 1.0 };
+    u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+}
+
+/// Fast `no_std` approximation of `e^(-x)` for `x >= 0` (exact at 0, error `< 1e-4` on `[0, 12]`).
+#[inline]
+pub fn exp_neg_f32(x: f32) -> f32 {
+    if !x.is_finite() || x <= 0.0 {
+        return 1.0;
+    }
+    if x >= 12.0 {
+        return 0.0;
+    }
+    // Halve `x` 4 times (`x / 16 <= 0.75`), evaluate 5th-order Taylor on `-y`, then square 4 times.
+    let y = -x * 0.0625;
+    let mut e = 1.0 + y * (1.0 + y * (0.5 + y * (1.0 / 6.0 + y * (1.0 / 24.0 + y * (1.0 / 120.0)))));
+    e = e.max(0.0);
+    e *= e;
+    e *= e;
+    e *= e;
+    e *= e;
+    e.clamp(0.0, 1.0)
+}
+
+/// Frame-rate-independent exponential smoothing factor `1 - e^(-rate * dt_s)` in `[0.0, 1.0]`.
+#[inline]
+pub fn exp_smooth_alpha(rate_per_s: f32, dt_s: f32) -> f32 {
+    if !rate_per_s.is_finite() || !dt_s.is_finite() || rate_per_s <= 0.0 || dt_s <= 0.0 {
+        return 0.0;
+    }
+    (1.0 - exp_neg_f32(rate_per_s * dt_s)).clamp(0.0, 1.0)
+}
+
+/// Smoothly rotates unit direction `cur` toward `target` using spherical-like normalized blending
+/// (gracefully bends around antiparallel 180-degree flips via a stable horizontal orthogonal).
+#[inline]
+pub fn smooth_vec3_dir(cur: [f32; 3], target: [f32; 3], alpha: f32) -> [f32; 3] {
+    let a = vec3_normalize(cur, [0.0, 1.0, 0.0]);
+    let b = vec3_normalize(target, [0.0, 1.0, 0.0]);
+    let t = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 1.0 };
+    if t <= 1e-6 {
+        return a;
+    }
+    if t >= 1.0 - 1e-6 {
+        return b;
+    }
+    let dot = vec3_dot(a, b);
+    if dot < -0.995 {
+        let (axis, angle) = shortest_arc_axis_angle(a, b, PI);
+        let q = quat_from_axis_angle(axis, angle * t);
+        return vec3_normalize(quat_rotate_vec3(q, a), b);
+    }
+    let inv = 1.0 - t;
+    vec3_normalize(
+        [
+            a[0] * inv + b[0] * t,
+            a[1] * inv + b[1] * t,
+            a[2] * inv + b[2] * t,
+        ],
+        b,
+    )
+}
+
+/// Exponentially approaches `target_rad` from `cur_rad` along the shortest angular arc.
+#[inline]
+pub fn smooth_angle_exp(cur_rad: f32, target_rad: f32, alpha: f32) -> f32 {
+    let t = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 1.0 };
+    let diff = wrap_pi(target_rad - cur_rad);
+    wrap_pi(cur_rad + diff * t)
+}
+
+/// Pure helper deciding whether strand hair GPU simulation should be suppressed for `batch_skel`.
+#[inline]
+pub fn should_suppress_hair_sim(mode: u8, target_skel: usize, batch_skel: usize) -> bool {
+    mode != MODE_INACTIVE && target_skel != 0 && batch_skel == target_skel
 }
 
 #[inline]
@@ -361,19 +494,6 @@ pub fn compute_target_body_roll_rad(axis_local: [f32; 3], aim_local: [f32; 3]) -
     wrap_pi(atan2_f32(d_e2, d_e1) - atan2_f32(c0_e2, c0_e1))
 }
 
-/// Steps `cur_rad` toward `target_rad` along the shortest angular path by at most `max_step_rad`.
-pub fn smooth_angle_toward(cur_rad: f32, target_rad: f32, max_step_rad: f32) -> f32 {
-    let diff = wrap_pi(target_rad - cur_rad);
-    let step = max_step_rad.max(0.0);
-    if diff.abs() <= step {
-        wrap_pi(target_rad)
-    } else if diff > 0.0 {
-        wrap_pi(cur_rad + step)
-    } else {
-        wrap_pi(cur_rad - step)
-    }
-}
-
 /// Composed pure rigid-body transform `x' = q * x + t` (`||p'_i - p'_j|| == ||p_i - p_j||`).
 #[derive(Clone, Copy, Debug)]
 pub struct RigidXform {
@@ -387,6 +507,20 @@ impl RigidXform {
         let rp = quat_rotate_vec3(self.q, p);
         [rp[0] + self.t[0], rp[1] + self.t[1], rp[2] + self.t[2]]
     }
+
+    /// Composes `self` (outer) after `inner`: `x' = self.apply(inner.apply(x))`.
+    #[inline]
+    pub fn compose(&self, inner: Self) -> Self {
+        Self {
+            q: quat_normalize(quat_mul(self.q, inner.q)),
+            t: self.apply_point(inner.t),
+        }
+    }
+
+    pub const IDENTITY: Self = Self {
+        q: [0.0, 0.0, 0.0, 1.0],
+        t: [0.0, 0.0, 0.0],
+    };
 
     /// Composes a post-rotation `q_post` pivoted around already-transformed joint `pivot_cur`:
     /// `x'' = pivot_cur + q_post * ((q * x + t) - pivot_cur)`.
@@ -428,7 +562,7 @@ pub fn compute_shootdodge_tier_xforms(
     p_spine3_raw: [f32; 3],
     p_spine4_raw: [f32; 3],
 ) -> ([RigidXform; 4], f32) {
-    let pose_w = (sample.angle_rad.abs() / POSE_FULL_ANGLE_RAD).clamp(0.0, 1.0);
+    let pose_w = smootherstep((sample.angle_rad.abs() / POSE_FULL_ANGLE_RAD).clamp(0.0, 1.0));
     let q_lay = quat_from_axis_angle(axis_local, sample.angle_rad);
 
     // Smooth body roll-over around the live tilted spine axis `Q_lay * (0, 0, 1)`.
@@ -491,9 +625,168 @@ pub fn compute_shootdodge_tier_xforms(
     ([t0, t1, t2, t3], aim_delta)
 }
 
+/// Computes the 8-tier athletic tucked Combat Roll rigid transforms (`tier 0..=7`) from a live
+/// `sample` and C2 tuck envelope `tuck in [0.0, 1.0]`:
+/// - Applies anatomical standing-space tuck FIRST (`+X` right, `+Y` forward, `+Z` up):
+///   - Spine1/3/4 curl gently forward (`+30 deg` total) into a compact shoulder-roll ball while
+///     keeping the head, arms, and two-handed weapon grip 100% rigid.
+///   - Left & Right Thighs flex forward (`+46 deg * tuck` around `[+1, 0, 0]`) bringing knees up.
+///   - Left & Right Calves fold back (`+73 deg * tuck` around `[-1, 0, 0]`) tucking heels cleanly.
+/// - THEN pre-composes the full-body rigid 360-degree roll `t0` (`axis_local`, `angle_rad`,
+///   `drop_z`). Every single bone length & joint attachment stays invariant to `< 1e-5 m`!
+#[allow(clippy::too_many_arguments)]
+pub fn compute_tucked_roll_tier_xforms(
+    axis_local: [f32; 3],
+    sample: RigidPoseSample,
+    tuck: f32,
+    p_spine1_raw: [f32; 3],
+    p_spine3_raw: [f32; 3],
+    p_spine4_raw: [f32; 3],
+    p_l_thigh_raw: [f32; 3],
+    p_l_calf_raw: [f32; 3],
+    p_r_thigh_raw: [f32; 3],
+    p_r_calf_raw: [f32; 3],
+) -> [RigidXform; 8] {
+    let q_roll = quat_from_axis_angle(axis_local, sample.angle_rad);
+    let pivot = [0.0f32, 0.0f32, ROLL_PIVOT_Z];
+    let r_piv = quat_rotate_vec3(q_roll, pivot);
+    let t0 = RigidXform {
+        q: q_roll,
+        t: [
+            pivot[0] - r_piv[0],
+            pivot[1] - r_piv[1],
+            pivot[2] + sample.drop_z - r_piv[2],
+        ],
+    };
+
+    let tk = if tuck.is_finite() {
+        tuck.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if tk <= 1e-4 {
+        return [t0; 8];
+    }
+
+    // Anatomical standing-space forward curl (`[-1, 0, 0]`) for Spine1 -> Spine3 -> Spine4.
+    let q_s1 = quat_from_axis_angle([-1.0, 0.0, 0.0], ROLL_SPINE1_CURL_RAD * tk);
+    let q_s3 = quat_from_axis_angle([-1.0, 0.0, 0.0], ROLL_SPINE3_CURL_RAD * tk);
+    let q_s4 = quat_from_axis_angle([-1.0, 0.0, 0.0], ROLL_SPINE4_CURL_RAD * tk);
+    let l1 = RigidXform::IDENTITY.compose_pivot_rot(q_s1, p_spine1_raw);
+    let l2 = l1.compose_pivot_rot(q_s3, l1.apply_point(p_spine3_raw));
+    let l3 = l2.compose_pivot_rot(q_s4, l2.apply_point(p_spine4_raw));
+
+    // Anatomical hip flexion (`[+1, 0, 0]` brings knees forward/up) + knee flexion (`[-1, 0, 0]`
+    // folds calves/heels cleanly backward toward glutes).
+    let q_thigh = quat_from_axis_angle([1.0, 0.0, 0.0], ROLL_THIGH_TUCK_RAD * tk);
+    let q_knee = quat_from_axis_angle([-1.0, 0.0, 0.0], ROLL_KNEE_TUCK_RAD * tk);
+
+    let l4 = RigidXform::IDENTITY.compose_pivot_rot(q_thigh, p_l_thigh_raw);
+    let l5 = l4.compose_pivot_rot(q_knee, l4.apply_point(p_l_calf_raw));
+
+    let l6 = RigidXform::IDENTITY.compose_pivot_rot(q_thigh, p_r_thigh_raw);
+    let l7 = l6.compose_pivot_rot(q_knee, l6.apply_point(p_r_calf_raw));
+
+    [
+        t0,
+        t0.compose(l1),
+        t0.compose(l2),
+        t0.compose(l3),
+        t0.compose(l4),
+        t0.compose(l5),
+        t0.compose(l6),
+        t0.compose(l7),
+    ]
+}
+
+/// Applies the 8-tier athletic tucked Combat Roll to `m_Object[0..active]` in one O(N) pass.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn apply_tucked_roll_pose_to_buffer(
+    buf: usize,
+    active: usize,
+    axis_local: [f32; 3],
+    sample: RigidPoseSample,
+    tuck: f32,
+    tiers: &[u8],
+    spine1_slot: usize,
+    spine3_slot: usize,
+    spine4_slot: usize,
+    l_thigh_slot: usize,
+    l_calf_slot: usize,
+    r_thigh_slot: usize,
+    r_calf_slot: usize,
+) -> bool {
+    if buf == 0
+        || active == 0
+        || active > MAX_ACTIVE_BONES
+        || tiers.len() < active
+        || spine1_slot >= active
+        || spine3_slot >= active
+        || spine4_slot >= active
+        || l_thigh_slot >= active
+        || l_calf_slot >= active
+        || r_thigh_slot >= active
+        || r_calf_slot >= active
+    {
+        return false;
+    }
+    if !sample.angle_rad.is_finite() || !sample.drop_z.is_finite() {
+        return false;
+    }
+    if sample.angle_rad.abs() <= 1e-4 && sample.drop_z.abs() <= 1e-4 {
+        return false;
+    }
+
+    let obj_base = buf + (active + 1) * nm::TRANSFORM_V_SIZE;
+    let rd_pos = |slot: usize| -> Option<[f32; 3]> {
+        let p = unsafe { rd::<TransformV>(obj_base + slot * nm::TRANSFORM_V_SIZE) }.trans;
+        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+            Some([p[0], p[1], p[2]])
+        } else {
+            None
+        }
+    };
+    let (Some(p1), Some(p3), Some(p4), Some(plt), Some(plc), Some(prt), Some(prc)) = (
+        rd_pos(spine1_slot),
+        rd_pos(spine3_slot),
+        rd_pos(spine4_slot),
+        rd_pos(l_thigh_slot),
+        rd_pos(l_calf_slot),
+        rd_pos(r_thigh_slot),
+        rd_pos(r_calf_slot),
+    ) else {
+        return false;
+    };
+
+    let xforms = compute_tucked_roll_tier_xforms(
+        axis_local, sample, tuck, p1, p3, p4, plt, plc, prt, prc,
+    );
+
+    for slot in 0..active {
+        let addr = obj_base + slot * nm::TRANSFORM_V_SIZE;
+        let mut xform = unsafe { rd::<TransformV>(addr) };
+        if !xform.trans[0].is_finite()
+            || !xform.trans[1].is_finite()
+            || !xform.trans[2].is_finite()
+        {
+            continue;
+        }
+        let tier = (tiers[slot] as usize).min(7);
+        let xf = xforms[tier];
+        let np = xf.apply_point([xform.trans[0], xform.trans[1], xform.trans[2]]);
+        xform.trans[0] = np[0];
+        xform.trans[1] = np[1];
+        xform.trans[2] = np[2];
+        xform.rot = quat_normalize(quat_mul(xf.q, xform.rot));
+        unsafe { wr(addr, xform) };
+    }
+    true
+}
+
 /// Applies the 4-tier Shootdodge / 360-deg Prone upper-body & weapon aim pose to `m_Object[0..active]`
-/// in a single O(N) pass, returning `(applied, aim_delta_rad)`.
-pub unsafe fn apply_shootdodge_aim_pose_to_buffer(
+/// with optional gentle athletic knee flexion on `L_Calf`/`R_Calf` tiers (`5` and `7`).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn apply_shootdodge_aim_pose_with_legs_to_buffer(
     buf: usize,
     active: usize,
     axis_local: [f32; 3],
@@ -505,6 +798,7 @@ pub unsafe fn apply_shootdodge_aim_pose_to_buffer(
     spine1_slot: usize,
     spine3_slot: usize,
     spine4_slot: usize,
+    leg_calf_slots: Option<(usize, usize)>,
 ) -> (bool, f32) {
     if buf == 0
         || active == 0
@@ -531,7 +825,7 @@ pub unsafe fn apply_shootdodge_aim_pose_to_buffer(
         return (false, 0.0);
     }
 
-    let (xforms, aim_delta) = compute_shootdodge_tier_xforms(
+    let (xforms4, aim_delta) = compute_shootdodge_tier_xforms(
         axis_local,
         sample,
         body_roll_rad,
@@ -542,6 +836,32 @@ pub unsafe fn apply_shootdodge_aim_pose_to_buffer(
         [p4_raw[0], p4_raw[1], p4_raw[2]],
     );
 
+    // Build 8-tier table: tiers 0..=3 match `xforms4`; thighs (4, 6) ride cleanly with `t0`;
+    // calves/feet (5, 7) receive a gentle anatomical knee flex (`~18 deg * pose_w`) when available.
+    let mut xforms8 = [
+        xforms4[0], xforms4[1], xforms4[2], xforms4[3],
+        xforms4[0], xforms4[0], xforms4[0], xforms4[0],
+    ];
+    if let Some((lc, rc)) = leg_calf_slots {
+        if lc < active && rc < active {
+            let pose_w = smootherstep((sample.angle_rad.abs() / POSE_FULL_ANGLE_RAD).clamp(0.0, 1.0));
+            let knee_ang = SHOOTDODGE_KNEE_FLEX_RAD * pose_w;
+            if knee_ang > 1e-4 {
+                let plc = unsafe { rd::<TransformV>(obj_base + lc * nm::TRANSFORM_V_SIZE) }.trans;
+                let prc = unsafe { rd::<TransformV>(obj_base + rc * nm::TRANSFORM_V_SIZE) }.trans;
+                if plc[0].is_finite() && prc[0].is_finite() {
+                    let q_knee = quat_from_axis_angle([-1.0, 0.0, 0.0], knee_ang);
+                    let l_local = RigidXform::IDENTITY
+                        .compose_pivot_rot(q_knee, [plc[0], plc[1], plc[2]]);
+                    let r_local = RigidXform::IDENTITY
+                        .compose_pivot_rot(q_knee, [prc[0], prc[1], prc[2]]);
+                    xforms8[5] = xforms4[0].compose(l_local);
+                    xforms8[7] = xforms4[0].compose(r_local);
+                }
+            }
+        }
+    }
+
     for slot in 0..active {
         let addr = obj_base + slot * nm::TRANSFORM_V_SIZE;
         let mut xform = unsafe { rd::<TransformV>(addr) };
@@ -551,8 +871,8 @@ pub unsafe fn apply_shootdodge_aim_pose_to_buffer(
         {
             continue;
         }
-        let tier = (tiers[slot] as usize).min(3);
-        let xf = xforms[tier];
+        let tier = (tiers[slot] as usize).min(7);
+        let xf = xforms8[tier];
         let np = xf.apply_point([xform.trans[0], xform.trans[1], xform.trans[2]]);
         xform.trans[0] = np[0];
         xform.trans[1] = np[1];
@@ -562,6 +882,40 @@ pub unsafe fn apply_shootdodge_aim_pose_to_buffer(
     }
 
     (true, aim_delta)
+}
+
+/// Applies the 4-tier Shootdodge / 360-deg Prone upper-body & weapon aim pose to `m_Object[0..active]`
+/// in a single O(N) pass, returning `(applied, aim_delta_rad)`.
+#[cfg(test)]
+pub unsafe fn apply_shootdodge_aim_pose_to_buffer(
+    buf: usize,
+    active: usize,
+    axis_local: [f32; 3],
+    sample: RigidPoseSample,
+    body_roll_rad: f32,
+    crawl_sway_rad: f32,
+    aim_local: [f32; 3],
+    tiers: &[u8],
+    spine1_slot: usize,
+    spine3_slot: usize,
+    spine4_slot: usize,
+) -> (bool, f32) {
+    unsafe {
+        apply_shootdodge_aim_pose_with_legs_to_buffer(
+            buf,
+            active,
+            axis_local,
+            sample,
+            body_roll_rad,
+            crawl_sway_rad,
+            aim_local,
+            tiers,
+            spine1_slot,
+            spine3_slot,
+            spine4_slot,
+            None,
+        )
+    }
 }
 
 /// Classifies every active bone slot into Tier 0..=3 by walking GTA VI's exact parent table
@@ -620,6 +974,10 @@ fn refresh_upper_body_cache(skel: usize) {
     let ik_r_idx = native_mesh::skeleton_bone_index(skel, BONE_IK_R_HAND).unwrap_or(-1);
     let ik_l_idx = native_mesh::skeleton_bone_index(skel, BONE_IK_L_HAND).unwrap_or(-1);
     let ik_head_idx = native_mesh::skeleton_bone_index(skel, BONE_IK_HEAD).unwrap_or(-1);
+    let l_thigh_idx = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_L_THIGH).unwrap_or(-1);
+    let l_calf_idx = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_L_CALF).unwrap_or(-1);
+    let r_thigh_idx = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_R_THIGH).unwrap_or(-1);
+    let r_calf_idx = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_R_CALF).unwrap_or(-1);
 
     let b2s_base = buf + (2 * active + 1) * nm::TRANSFORM_V_SIZE;
     let map_slot = |bone_idx: i32| -> u16 {
@@ -640,6 +998,10 @@ fn refresh_upper_body_cache(skel: usize) {
     if s1 == INVALID_SLOT || s3 == INVALID_SLOT || s4 == INVALID_SLOT {
         return;
     }
+    let lt = map_slot(l_thigh_idx);
+    let lc = map_slot(l_calf_idx);
+    let rt = map_slot(r_thigh_idx);
+    let rc = map_slot(r_calf_idx);
 
     // Invalidate while populating.
     UPPER_CACHE_SKEL.store(0, Ordering::Release);
@@ -691,6 +1053,22 @@ fn refresh_upper_body_cache(skel: usize) {
                 tier = 1;
                 break;
             }
+            if l_calf_idx >= 0 && cur == l_calf_idx {
+                tier = 5;
+                break;
+            }
+            if l_thigh_idx >= 0 && cur == l_thigh_idx {
+                tier = 4;
+                break;
+            }
+            if r_calf_idx >= 0 && cur == r_calf_idx {
+                tier = 7;
+                break;
+            }
+            if r_thigh_idx >= 0 && cur == r_thigh_idx {
+                tier = 6;
+                break;
+            }
             let p = get_parent(cur as usize);
             if p == cur {
                 break;
@@ -702,7 +1080,8 @@ fn refresh_upper_body_cache(skel: usize) {
             match tier {
                 1 => c1 += 1,
                 2 => c2 += 1,
-                _ => c3 += 1,
+                3 => c3 += 1,
+                _ => {}
             }
             if b as i32 == ph_r_idx {
                 ph_r_tier = tier as u32;
@@ -713,6 +1092,10 @@ fn refresh_upper_body_cache(skel: usize) {
     SPINE1_SLOT.store(s1, Ordering::Relaxed);
     SPINE3_SLOT.store(s3, Ordering::Relaxed);
     SPINE4_SLOT.store(s4, Ordering::Relaxed);
+    L_THIGH_SLOT.store(lt, Ordering::Relaxed);
+    L_CALF_SLOT.store(lc, Ordering::Relaxed);
+    R_THIGH_SLOT.store(rt, Ordering::Relaxed);
+    R_CALF_SLOT.store(rc, Ordering::Relaxed);
     let packed = (c1.min(255))
         | ((c2.min(255)) << 8)
         | ((c3.min(1023)) << 16)
@@ -741,20 +1124,25 @@ pub struct RigidPoseSample {
     pub drop_z: f32,
 }
 
+/// Smooth C2 bell curve `sin(pi * smootherstep(t))^2` in `[0.0, 1.0]` for tucked roll limbs
+/// and vertical ground-contact drop (zero value, zero slope, zero curvature at `t = 0` and `t = 1`).
+#[inline]
+pub fn sample_roll_tuck(t: f32) -> f32 {
+    let s = smootherstep(t);
+    let (sin_pi, _) = sin_cos_f32(PI * s);
+    let clamped = sin_pi.max(0.0);
+    clamped * clamped
+}
+
 pub fn sample_roll_curve(t: f32) -> RigidPoseSample {
-    let u = if t.is_finite() {
-        t.clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    let s = smoothstep(u);
+    let s = smootherstep(t);
     let angle_rad = TAU * s;
-    let (sin_pi, _) = sin_cos_f32(PI * u);
-    let drop_z = -ROLL_TUCK_DROP_Z * sin_pi.max(0.0);
+    let tuck = sample_roll_tuck(t);
+    let drop_z = -ROLL_TUCK_DROP_Z * tuck;
     RigidPoseSample { angle_rad, drop_z }
 }
 
-/// Evaluates a smooth cubic-eased interpolation between `(start_angle, start_drop)` and
+/// Evaluates a smooth C2 quintic-eased interpolation between `(start_angle, start_drop)` and
 /// `(target_angle, target_drop)` over `u in [0.0, 1.0]`.
 pub fn sample_pose_interp(
     start_angle: f32,
@@ -763,7 +1151,7 @@ pub fn sample_pose_interp(
     target_drop: f32,
     u: f32,
 ) -> RigidPoseSample {
-    let s = smoothstep(if u.is_finite() { u } else { 1.0 });
+    let s = smootherstep(u);
     RigidPoseSample {
         angle_rad: start_angle + (target_angle - start_angle) * s,
         drop_z: start_drop + (target_drop - start_drop) * s,
@@ -1035,23 +1423,66 @@ extern "C" fn secmo_foreach_hook(comp_ext: usize, mask: u8, fn_wrapper: usize) {
 }
 
 // ---------------------------------------------------------------------------
+// Strand-hair groom physics sync hook (`CHairManager_UpdateInstanceFlags`)
+// ---------------------------------------------------------------------------
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+extern "C" fn hair_update_flags_hook(inst: usize, flags_in: usize, batch: usize) -> u64 {
+    let orig_addr = ORIG_HAIR_UPDATE_FLAGS.load(Ordering::Acquire);
+    // SAFETY: `ORIG_HAIR_UPDATE_FLAGS` points to `game_base + 0x02BD_3820`
+    // (`CHairManager_UpdateInstanceFlags`).
+    let orig: extern "C" fn(usize, usize, usize) -> u64 =
+        unsafe { core::mem::transmute(orig_addr) };
+
+    if plausible(batch) {
+        let batch_skel = unsafe { rd::<usize>(batch + HAIR_BATCH_SKEL_OFF) };
+        if batch_skel != 0 {
+            let mode = MODE.load(Ordering::Acquire);
+            let target_skel = TARGET_SKEL.load(Ordering::Relaxed);
+            if should_suppress_hair_sim(mode, target_skel, batch_skel) && plausible(flags_in) {
+                // Zero GTA VI's native per-instance hair simulation weight (`v186`, stack-local
+                // to `CHairManager_SubmitBatch`) so Lucia's bun / ponytail / strand grooms skin
+                // 100% from our rotated `crSkeleton::m_Object` with zero floating or detachment,
+                // then restore the stack slot and let `sub_144ED92D0` reset sim history cleanly.
+                let orig_w = unsafe { rd::<u8>(flags_in + HAIR_FLAGS_SIM_WEIGHT_OFF) };
+                unsafe { wr(flags_in + HAIR_FLAGS_SIM_WEIGHT_OFF, 0u8) };
+                let ret = orig(inst, flags_in, batch);
+                unsafe { wr(flags_in + HAIR_FLAGS_SIM_WEIGHT_OFF, orig_w) };
+                HAIR_ZEROED_CALLS.fetch_add(1, Ordering::Relaxed);
+                let _ = HAIR_MAX_ORIG_WEIGHT_BYTE.fetch_max(orig_w, Ordering::Relaxed);
+                return ret;
+            }
+            if batch_skel == LAST_PLAYER_SKEL.load(Ordering::Relaxed) {
+                HAIR_NORMAL_PLAYER_CALLS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    orig(inst, flags_in, batch)
+}
+
+// ---------------------------------------------------------------------------
 // 4-site call hook on `crSkeleton_UpdateObjects` (runs on AnimJob & IK threads)
 // ---------------------------------------------------------------------------
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-fn current_live_sample(mode: u8, now_ms: u64) -> Option<RigidPoseSample> {
+fn current_live_sample(mode: u8, now_ms: u64) -> Option<(RigidPoseSample, f32)> {
     match mode {
         MODE_COMBAT_ROLL => {
             let anchor_t = f32::from_bits(ANCHOR_PROGRESS_BITS.load(Ordering::Relaxed));
             let anchor_ms = ANCHOR_REAL_MS.load(Ordering::Relaxed);
             let rate = f32::from_bits(RATE_PER_MS_BITS.load(Ordering::Relaxed));
-            // Cap sub-tick extrapolation to 40 ms so frame hitches never skip the 360 roll.
-            let dt = now_ms.saturating_sub(anchor_ms).min(40) as f32;
-            let t = (anchor_t + dt * rate).clamp(0.0, 1.0);
+            // Allow up to 250 ms of smooth real-time extrapolation between mod ticks (eliminating
+            // any 40 ms freeze stutter when timers fire unevenly) and keep progress monotonic.
+            let dt = now_ms.saturating_sub(anchor_ms).min(250) as f32;
+            let raw_t = (anchor_t + dt * rate).clamp(0.0, 1.0);
+            let prev_t = f32::from_bits(ROLL_RENDERED_PROGRESS_BITS.load(Ordering::Relaxed));
+            let t = raw_t.max(prev_t).clamp(0.0, 1.0);
+            ROLL_RENDERED_PROGRESS_BITS.store(t.to_bits(), Ordering::Relaxed);
             if t >= 1.0 {
                 return None;
             }
-            Some(sample_roll_curve(t))
+            Some((sample_roll_curve(t), sample_roll_tuck(t)))
         }
         MODE_SHOOTDODGE_POSE => {
             let start_ang = f32::from_bits(POSE_START_ANGLE_BITS.load(Ordering::Relaxed));
@@ -1065,10 +1496,59 @@ fn current_live_sample(mode: u8, now_ms: u64) -> Option<RigidPoseSample> {
             if sample.angle_rad.abs() <= 1e-4 && sample.drop_z.abs() <= 1e-4 {
                 return None;
             }
-            Some(sample)
+            Some((sample, 0.0))
         }
         _ => None,
     }
+}
+
+/// Advances full-FPS critically-damped exponential smoothing of `aim_local`, `body_roll`, and
+/// `crawl_sway` at most once per unique millisecond so multi-pass `crSkeleton_UpdateObjects` calls
+/// on the same frame share identical smoothed bone matrices (zero render-vs-shadow drift).
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn advance_render_fps_smoothing(now_ms: u64) -> ([f32; 3], f32, f32) {
+    let prev_ms = LAST_SMOOTH_MS.load(Ordering::Relaxed);
+    let mut cur_aim = [
+        f32::from_bits(AIM_DIR_LOCAL_BITS[0].load(Ordering::Relaxed)),
+        f32::from_bits(AIM_DIR_LOCAL_BITS[1].load(Ordering::Relaxed)),
+        f32::from_bits(AIM_DIR_LOCAL_BITS[2].load(Ordering::Relaxed)),
+    ];
+    let mut cur_roll = f32::from_bits(BODY_ROLL_RAD_BITS.load(Ordering::Relaxed));
+    let mut cur_sway = f32::from_bits(CRAWL_SWAY_BITS.load(Ordering::Relaxed));
+
+    if prev_ms == 0 || now_ms > prev_ms {
+        let swapped = LAST_SMOOTH_MS.compare_exchange(
+            prev_ms,
+            now_ms,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+        if swapped.is_ok() && prev_ms != 0 {
+            let dt_s = (now_ms.saturating_sub(prev_ms).min(60) as f32) * 0.001;
+            let target_aim = [
+                f32::from_bits(AIM_TARGET_LOCAL_BITS[0].load(Ordering::Relaxed)),
+                f32::from_bits(AIM_TARGET_LOCAL_BITS[1].load(Ordering::Relaxed)),
+                f32::from_bits(AIM_TARGET_LOCAL_BITS[2].load(Ordering::Relaxed)),
+            ];
+            let target_roll = f32::from_bits(BODY_ROLL_TARGET_BITS.load(Ordering::Relaxed));
+            let target_sway = f32::from_bits(CRAWL_SWAY_TARGET_BITS.load(Ordering::Relaxed));
+
+            let a_aim = exp_smooth_alpha(AIM_SMOOTH_RATE_S, dt_s);
+            let a_roll = exp_smooth_alpha(BODY_ROLL_SMOOTH_RATE_S, dt_s);
+            let a_sway = exp_smooth_alpha(CRAWL_SWAY_SMOOTH_RATE_S, dt_s);
+
+            cur_aim = smooth_vec3_dir(cur_aim, target_aim, a_aim);
+            cur_roll = smooth_angle_exp(cur_roll, target_roll, a_roll);
+            cur_sway += (target_sway - cur_sway) * a_sway;
+
+            for i in 0..3 {
+                AIM_DIR_LOCAL_BITS[i].store(cur_aim[i].to_bits(), Ordering::Relaxed);
+            }
+            BODY_ROLL_RAD_BITS.store(cur_roll.to_bits(), Ordering::Relaxed);
+            CRAWL_SWAY_BITS.store(cur_sway.to_bits(), Ordering::Relaxed);
+        }
+    }
+    (cur_aim, cur_roll, cur_sway)
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -1088,7 +1568,7 @@ extern "C" fn skel_update_hook(skel: usize, a2: usize, a3: usize, a4: usize) -> 
     }
 
     let now_ms = viper_rt::sys::now_ms();
-    let Some(sample) = current_live_sample(mode, now_ms) else {
+    let Some((sample, roll_tuck)) = current_live_sample(mode, now_ms) else {
         return ret;
     };
 
@@ -1107,24 +1587,28 @@ extern "C" fn skel_update_hook(skel: usize, a2: usize, a3: usize, a4: usize) -> 
             return ret;
         }
         let active = active_raw as usize;
+        let cache_ok = UPPER_CACHE_SKEL.load(Ordering::Acquire) == skel
+            && UPPER_CACHE_ACTIVE.load(Ordering::Relaxed) as usize == active;
+        let s1 = SPINE1_SLOT.load(Ordering::Relaxed) as usize;
+        let s3 = SPINE3_SLOT.load(Ordering::Relaxed) as usize;
+        let s4 = SPINE4_SLOT.load(Ordering::Relaxed) as usize;
+        let lt = L_THIGH_SLOT.load(Ordering::Relaxed) as usize;
+        let lc = L_CALF_SLOT.load(Ordering::Relaxed) as usize;
+        let rt = R_THIGH_SLOT.load(Ordering::Relaxed) as usize;
+        let rc = R_CALF_SLOT.load(Ordering::Relaxed) as usize;
+
         let applied = if mode == MODE_SHOOTDODGE_POSE {
-            let sway = f32::from_bits(CRAWL_SWAY_BITS.load(Ordering::Relaxed));
-            let body_roll = f32::from_bits(BODY_ROLL_RAD_BITS.load(Ordering::Relaxed));
-            let aim_local = [
-                f32::from_bits(AIM_DIR_LOCAL_BITS[0].load(Ordering::Relaxed)),
-                f32::from_bits(AIM_DIR_LOCAL_BITS[1].load(Ordering::Relaxed)),
-                f32::from_bits(AIM_DIR_LOCAL_BITS[2].load(Ordering::Relaxed)),
-            ];
-            let cache_ok = UPPER_CACHE_SKEL.load(Ordering::Acquire) == skel
-                && UPPER_CACHE_ACTIVE.load(Ordering::Relaxed) as usize == active;
-            let s1 = SPINE1_SLOT.load(Ordering::Relaxed) as usize;
-            let s3 = SPINE3_SLOT.load(Ordering::Relaxed) as usize;
-            let s4 = SPINE4_SLOT.load(Ordering::Relaxed) as usize;
+            let (aim_local, body_roll, sway) = advance_render_fps_smoothing(now_ms);
             if cache_ok && s1 < active && s3 < active && s4 < active {
                 // SAFETY: `TIER_MASK` is immutable while `UPPER_CACHE_SKEL == skel` (`Release`/`Acquire`).
                 let tiers = core::slice::from_raw_parts(TIER_MASK.as_ptr() as *const u8, active);
-                let (ok, aim_delta) = apply_shootdodge_aim_pose_to_buffer(
-                    buf, active, axis, sample, body_roll, sway, aim_local, tiers, s1, s3, s4,
+                let legs = if lc < active && rc < active {
+                    Some((lc, rc))
+                } else {
+                    None
+                };
+                let (ok, aim_delta) = apply_shootdodge_aim_pose_with_legs_to_buffer(
+                    buf, active, axis, sample, body_roll, sway, aim_local, tiers, s1, s3, s4, legs,
                 );
                 if ok && aim_delta > 1e-3 {
                     AIM_APPLIED_FRAMES.fetch_add(1, Ordering::Relaxed);
@@ -1138,6 +1622,20 @@ extern "C" fn skel_update_hook(skel: usize, a2: usize, a3: usize, a4: usize) -> 
             } else {
                 apply_rigid_pose_to_buffer_with_sway(buf, active, axis, sample, sway)
             }
+        } else if cache_ok
+            && s1 < active
+            && s3 < active
+            && s4 < active
+            && lt < active
+            && lc < active
+            && rt < active
+            && rc < active
+        {
+            // SAFETY: `TIER_MASK` is immutable while `UPPER_CACHE_SKEL == skel` (`Release`/`Acquire`).
+            let tiers = core::slice::from_raw_parts(TIER_MASK.as_ptr() as *const u8, active);
+            apply_tucked_roll_pose_to_buffer(
+                buf, active, axis, sample, roll_tuck, tiers, s1, s3, s4, lt, lc, rt, rc,
+            )
         } else {
             apply_rigid_pose_to_buffer_with_sway(buf, active, axis, sample, 0.0)
         };
@@ -1246,6 +1744,36 @@ pub fn ensure_installed() -> bool {
                     viper::log!("dive-and-shoot roll_anim: SecMotion hook skipped ({e})");
                 }
             }
+
+            // Install the player-scoped strand-hair groom simulation sync hook at `0x02BD_48B3`
+            // so simulated hair buns / ponytails (e.g. Lucia's hair) stay 100% attached to the
+            // rotated head skeleton during Dive, Prone, and Combat Roll instead of floating at
+            // standing height, and seamlessly re-engage full hair physics upon standing back up.
+            ORIG_HAIR_UPDATE_FLAGS
+                .store(base + HAIR_UPDATE_FLAGS_TARGET_RVA as usize, Ordering::Release);
+            let hair_rep = hair_update_flags_hook as extern "C" fn(usize, usize, usize) -> u64
+                as *const core::ffi::c_void;
+            let hair_sites = [viper_rt::hooks::CallSite {
+                call_rva: HAIR_UPDATE_FLAGS_CALL_RVA,
+                original_rva: HAIR_UPDATE_FLAGS_TARGET_RVA,
+                replacement: hair_rep,
+            }];
+            match unsafe { viper_rt::hooks::redirect_with_tail_jumps(base, size, &hair_sites, &[]) } {
+                Ok(viper_rt::hooks::HookStatus::Installed) => {
+                    HAIR_INSTALLED.store(true, Ordering::Release);
+                    viper::log!(
+                        "dive-and-shoot roll_anim: installed CHairManager hair-sync hook (0x02BD48B3 -> 0x02BD3820)"
+                    );
+                }
+                Ok(viper_rt::hooks::HookStatus::AlreadyPatched) => {
+                    viper::log!(
+                        "dive-and-shoot roll_anim: CHairManager hair-sync hook already patched; continuing"
+                    );
+                }
+                Err(e) => {
+                    viper::log!("dive-and-shoot roll_anim: CHairManager hair-sync hook skipped ({e})");
+                }
+            }
         }
         skel_ok
     }
@@ -1292,11 +1820,16 @@ pub fn start_combat_roll(me: &Ped<'_>, world_roll_dir: Vec3, duration_real_ms: u
     ANCHOR_PROGRESS_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     ANCHOR_REAL_MS.store(now, Ordering::Relaxed);
     RATE_PER_MS_BITS.store(rate.to_bits(), Ordering::Relaxed);
+    ROLL_RENDERED_PROGRESS_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     APPLIED_FRAMES.store(0, Ordering::Relaxed);
     PEAK_ANGLE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     SECMO_ZEROED_GARMENTS.store(0, Ordering::Relaxed);
     SECMO_MAX_ORIG_WEIGHT_BYTE.store(0, Ordering::Relaxed);
+    HAIR_ZEROED_CALLS.store(0, Ordering::Relaxed);
+    HAIR_MAX_ORIG_WEIGHT_BYTE.store(0, Ordering::Relaxed);
+    refresh_upper_body_cache(skel);
     TARGET_SKEL.store(skel, Ordering::Relaxed);
+    LAST_PLAYER_SKEL.store(skel, Ordering::Relaxed);
     TARGET_PED.store(me.address(), Ordering::Relaxed);
     MODE.store(MODE_COMBAT_ROLL, Ordering::Release);
     true
@@ -1309,7 +1842,9 @@ pub fn sync_roll_progress(me: &Ped<'_>, progress: f32, time_scale: f32, total_ga
     }
     let skel = native_mesh::ped_skeleton(me);
     if plausible(skel) {
+        refresh_upper_body_cache(skel);
         TARGET_SKEL.store(skel, Ordering::Relaxed);
+        LAST_PLAYER_SKEL.store(skel, Ordering::Relaxed);
     }
     TARGET_PED.store(me.address(), Ordering::Relaxed);
     let clamped = if progress.is_finite() {
@@ -1317,13 +1852,15 @@ pub fn sync_roll_progress(me: &Ped<'_>, progress: f32, time_scale: f32, total_ga
     } else {
         1.0
     };
+    let prev_rendered = f32::from_bits(ROLL_RENDERED_PROGRESS_BITS.load(Ordering::Relaxed));
+    let smooth_anchor = clamped.max(prev_rendered).clamp(0.0, 1.0);
     let scale = if time_scale.is_finite() {
         time_scale.clamp(0.1, 2.0)
     } else {
         1.0
     };
     let rate = scale / (total_game_ms.max(150) as f32);
-    ANCHOR_PROGRESS_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    ANCHOR_PROGRESS_BITS.store(smooth_anchor.to_bits(), Ordering::Relaxed);
     ANCHOR_REAL_MS.store(now_real_ms(), Ordering::Relaxed);
     RATE_PER_MS_BITS.store(rate.to_bits(), Ordering::Relaxed);
 }
@@ -1355,27 +1892,36 @@ pub fn start_shootdodge_pose(
     POSE_TARGET_DROP_BITS.store(target_drop_z.to_bits(), Ordering::Relaxed);
     POSE_START_MS.store(now, Ordering::Relaxed);
     POSE_DUR_MS.store(blend_ms.max(16), Ordering::Relaxed);
+    CRAWL_SWAY_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     CRAWL_SWAY_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    AIM_TARGET_LOCAL_BITS[0].store(0.0f32.to_bits(), Ordering::Relaxed);
+    AIM_TARGET_LOCAL_BITS[1].store(1.0f32.to_bits(), Ordering::Relaxed);
+    AIM_TARGET_LOCAL_BITS[2].store(0.0f32.to_bits(), Ordering::Relaxed);
     AIM_DIR_LOCAL_BITS[0].store(0.0f32.to_bits(), Ordering::Relaxed);
     AIM_DIR_LOCAL_BITS[1].store(1.0f32.to_bits(), Ordering::Relaxed);
     AIM_DIR_LOCAL_BITS[2].store(0.0f32.to_bits(), Ordering::Relaxed);
+    BODY_ROLL_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     BODY_ROLL_RAD_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    LAST_SMOOTH_MS.store(now, Ordering::Relaxed);
     APPLIED_FRAMES.store(0, Ordering::Relaxed);
     PEAK_ANGLE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     AIM_APPLIED_FRAMES.store(0, Ordering::Relaxed);
     AIM_MAX_DELTA_DEG_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     SECMO_ZEROED_GARMENTS.store(0, Ordering::Relaxed);
     SECMO_MAX_ORIG_WEIGHT_BYTE.store(0, Ordering::Relaxed);
+    HAIR_ZEROED_CALLS.store(0, Ordering::Relaxed);
+    HAIR_MAX_ORIG_WEIGHT_BYTE.store(0, Ordering::Relaxed);
     refresh_upper_body_cache(skel);
     TARGET_SKEL.store(skel, Ordering::Relaxed);
+    LAST_PLAYER_SKEL.store(skel, Ordering::Relaxed);
     TARGET_PED.store(me.address(), Ordering::Relaxed);
     MODE.store(MODE_SHOOTDODGE_POSE, Ordering::Release);
     true
 }
 
-/// Updates the live 3D entity-local camera aim direction and smoothly advances the belly <-> side <->
-/// supine body roll-over angle during Shootdodge Dive & 360-degree Prone Ground Shooting.
-pub fn update_shootdodge_aim(me: &Ped<'_>, aim_local: [f32; 3], dt_s: f32) {
+/// Updates the target 3D entity-local camera aim direction & target body roll-over angle;
+/// `skel_update_hook` exponentially smooths the rendered pose at full native render FPS.
+pub fn update_shootdodge_aim(me: &Ped<'_>, aim_local: [f32; 3], _dt_s: f32) {
     if MODE.load(Ordering::Relaxed) != MODE_SHOOTDODGE_POSE {
         return;
     }
@@ -1383,12 +1929,13 @@ pub fn update_shootdodge_aim(me: &Ped<'_>, aim_local: [f32; 3], dt_s: f32) {
     if plausible(skel) {
         refresh_upper_body_cache(skel);
         TARGET_SKEL.store(skel, Ordering::Relaxed);
+        LAST_PLAYER_SKEL.store(skel, Ordering::Relaxed);
     }
     TARGET_PED.store(me.address(), Ordering::Relaxed);
 
     let aim_u = vec3_normalize(aim_local, [0.0, 1.0, 0.0]);
     for i in 0..3 {
-        AIM_DIR_LOCAL_BITS[i].store(aim_u[i].to_bits(), Ordering::Relaxed);
+        AIM_TARGET_LOCAL_BITS[i].store(aim_u[i].to_bits(), Ordering::Relaxed);
     }
     let axis = [
         f32::from_bits(AXIS_LOCAL_BITS[0].load(Ordering::Relaxed)),
@@ -1396,10 +1943,7 @@ pub fn update_shootdodge_aim(me: &Ped<'_>, aim_local: [f32; 3], dt_s: f32) {
         f32::from_bits(AXIS_LOCAL_BITS[2].load(Ordering::Relaxed)),
     ];
     let target_roll = compute_target_body_roll_rad(axis, aim_u);
-    let cur_roll = f32::from_bits(BODY_ROLL_RAD_BITS.load(Ordering::Relaxed));
-    let max_step = BODY_ROLL_SPEED_RAD_S * dt_s.clamp(0.005, 0.1);
-    let next_roll = smooth_angle_toward(cur_roll, target_roll, max_step);
-    BODY_ROLL_RAD_BITS.store(next_roll.to_bits(), Ordering::Relaxed);
+    BODY_ROLL_TARGET_BITS.store(target_roll.to_bits(), Ordering::Relaxed);
 }
 
 /// Returns `(aim_frames, max_aim_delta_deg, tier1_cnt, tier2_cnt, tier3_cnt, ph_r_hand_tier)`.
@@ -1464,28 +2008,46 @@ pub fn secmo_stats() -> (bool, u64, u8, u64) {
     )
 }
 
-/// Sets subtle rigid-body crawl sway (`±0.045 rad` max) while crawling prone on the ground.
+/// Returns `(hair_hook_installed, zeroed_hair_calls, max_orig_weight_byte, normal_player_calls)`.
+pub fn hair_stats() -> (bool, u64, u8, u64) {
+    (
+        HAIR_INSTALLED.load(Ordering::Relaxed),
+        HAIR_ZEROED_CALLS.load(Ordering::Relaxed),
+        HAIR_MAX_ORIG_WEIGHT_BYTE.load(Ordering::Relaxed),
+        HAIR_NORMAL_PLAYER_CALLS.load(Ordering::Relaxed),
+    )
+}
+
+/// Sets subtle target rigid-body crawl sway (`±0.06 rad` max), exponentially smoothed at render FPS.
 pub fn set_crawl_sway(sway_rad: f32) {
     let clamped = if sway_rad.is_finite() {
         sway_rad.clamp(-0.06, 0.06)
     } else {
         0.0
     };
-    CRAWL_SWAY_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    CRAWL_SWAY_TARGET_BITS.store(clamped.to_bits(), Ordering::Relaxed);
 }
 
 /// Immediately disarms the rigid-body pose hook and returns `(applied_frames, peak_deg)`.
 ///
-/// Leaves `TARGET_PED` intact so normal upright `SecMotion` frames continue incrementing
-/// restoration telemetry while `MODE == MODE_INACTIVE` passes straight through to vanilla cloth.
+/// Leaves `TARGET_PED` and `LAST_PLAYER_SKEL` intact so normal upright `SecMotion` and
+/// `CHairManager` frames continue incrementing restoration telemetry while `MODE == MODE_INACTIVE`
+/// passes straight through to vanilla cloth and hair strand physics.
 pub fn clear_with_stats() -> (u64, f32) {
     MODE.store(MODE_INACTIVE, Ordering::Release);
     TARGET_SKEL.store(0, Ordering::Relaxed);
+    ROLL_RENDERED_PROGRESS_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    CRAWL_SWAY_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     CRAWL_SWAY_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    BODY_ROLL_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     BODY_ROLL_RAD_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    AIM_TARGET_LOCAL_BITS[0].store(0.0f32.to_bits(), Ordering::Relaxed);
+    AIM_TARGET_LOCAL_BITS[1].store(1.0f32.to_bits(), Ordering::Relaxed);
+    AIM_TARGET_LOCAL_BITS[2].store(0.0f32.to_bits(), Ordering::Relaxed);
     AIM_DIR_LOCAL_BITS[0].store(0.0f32.to_bits(), Ordering::Relaxed);
     AIM_DIR_LOCAL_BITS[1].store(1.0f32.to_bits(), Ordering::Relaxed);
     AIM_DIR_LOCAL_BITS[2].store(0.0f32.to_bits(), Ordering::Relaxed);
+    LAST_SMOOTH_MS.store(0, Ordering::Relaxed);
     let frames = APPLIED_FRAMES.load(Ordering::Relaxed);
     let peak_deg = f32::from_bits(PEAK_ANGLE_BITS.load(Ordering::Relaxed)) * (180.0 / PI);
     (frames, peak_deg)

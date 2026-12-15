@@ -129,7 +129,10 @@ const PRONE_SLOWMO_RAMP_MS: u64 = 220;
 const PRONE_GRACE_MS: u64 = 450;
 const PRONE_MOVE_EXIT_MS: u64 = 350;
 const MAX_PRONE_REAL_MS: u64 = 18_000;
-const STANDUP_DURATION_MS: u64 = 260;
+const STANDUP_DURATION_MS: u64 = 380;
+/// Smooth C2 pose blend durations (real-time ms) for Shootdodge takeoff & touchdown settle.
+const SHOOTDODGE_LAUNCH_BLEND_MS: u64 = 220;
+const SHOOTDODGE_LANDING_BLEND_MS: u64 = 220;
 
 // Prone ground-crawling kinematics & safety guards (raycast-verified, zero wall/ledge clipping).
 const PRONE_CRAWL_SPEED_MPS: f32 = 1.05;
@@ -441,29 +444,29 @@ impl DivePower {
             // jump-flail animation) paired with a pure rigid-body 360-degree tucked roll across all
             // 4 `crSkeleton_UpdateObjects` call sites.
             (DiveStyle::CombatRoll, Self::Normal) => DivePhysics {
-                h_speed: 6.8,
-                up_speed: 0.95,
+                h_speed: 6.6,
+                up_speed: 0.90,
                 pitch_rate: 0.0,
                 pitch_game_ms: 0,
-                sustain_game_ms: 420,
+                sustain_game_ms: 460,
                 ragdoll_min_ms: 0,
                 ragdoll_max_ms: 0,
             },
             (DiveStyle::CombatRoll, Self::Long) => DivePhysics {
-                h_speed: 8.0,
-                up_speed: 1.05,
+                h_speed: 7.8,
+                up_speed: 1.00,
                 pitch_rate: 0.0,
                 pitch_game_ms: 0,
-                sustain_game_ms: 480,
+                sustain_game_ms: 520,
                 ragdoll_min_ms: 0,
                 ragdoll_max_ms: 0,
             },
             (DiveStyle::CombatRoll, Self::Short) => DivePhysics {
-                h_speed: 5.5,
-                up_speed: 0.85,
+                h_speed: 5.4,
+                up_speed: 0.80,
                 pitch_rate: 0.0,
                 pitch_game_ms: 0,
-                sustain_game_ms: 360,
+                sustain_game_ms: 380,
                 ragdoll_min_ms: 0,
                 ragdoll_max_ms: 0,
             },
@@ -586,6 +589,27 @@ fn smooth_heading_toward(current_yaw: f32, target_yaw: f32, max_step_rad: f32) -
     } else {
         wrap_angle_pi(current_yaw + delta.signum() * max_step_rad)
     }
+}
+
+/// Computes a smooth C2 horizontal flight speed envelope (`m/s`) over `[0, sustain_ms]`:
+/// - First `55 ms`: soft ramp from `0.65 -> 1.0` (no instantaneous impulse snap on takeoff).
+/// - Final `28%`: smooth C2 quintic ease-out from `1.0 -> 0.28` so momentum glides naturally into
+///   touchdown or roll recovery instead of slamming into an abrupt velocity brake.
+fn compute_smooth_flight_hspeed(base_speed: f32, elapsed_ms: u64, sustain_ms: u64) -> f32 {
+    if !base_speed.is_finite() || base_speed <= 0.0 {
+        return 0.0;
+    }
+    let dur = sustain_ms.max(120) as f32;
+    let t = (elapsed_ms as f32 / dur).clamp(0.0, 1.0);
+    let ramp_in_t = (elapsed_ms as f32 / 55.0).clamp(0.0, 1.0);
+    let ramp_in = 0.65 + 0.35 * roll_anim::smootherstep(ramp_in_t);
+    let ease_out = if t > 0.72 {
+        let u = ((t - 0.72) / 0.28).clamp(0.0, 1.0);
+        1.0 - 0.72 * roll_anim::smootherstep(u)
+    } else {
+        1.0
+    };
+    base_speed * ramp_in * ease_out
 }
 
 /// Computes damped linear velocity for arresting a Combat Roll's horizontal skid before stand-up.
@@ -1877,15 +1901,12 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
     }
 
     if is_balanced_roll {
-        // Balanced Combat Roll: compact crouch tuck + clean low horizontal glide impulse (no tall
-        // upright jump-flail pose fighting the roll), paired with a pure rigid-body 360-degree
-        // rotation across all 4 `crSkeleton_UpdateObjects` call sites.
-        let _ = set_posture_mode(&me, 1, 1);
-        let _ = me.set_velocity(Vec3::new(
-            dir.x * phys.h_speed,
-            dir.y * phys.h_speed,
-            phys.up_speed,
-        ));
+        // Balanced Combat Roll: smooth blended crouch tuck (`immediate = 0` avoids frame-0 snap)
+        // + eased low horizontal glide impulse, paired with our 8-tier athletic tucked 360-degree
+        // roll across all 4 `crSkeleton_UpdateObjects` call sites.
+        let _ = set_posture_mode(&me, 1, 0);
+        let init_h = compute_smooth_flight_hspeed(phys.h_speed, 0, phys.sustain_game_ms);
+        let _ = me.set_velocity(Vec3::new(dir.x * init_h, dir.y * init_h, phys.up_speed));
         let scale = cfg.slow_mo.scale().unwrap_or(1.0).max(0.2);
         let roll_real_ms = (phys.sustain_game_ms as f32 / scale) as u64;
         let ik_ok = roll_anim::start_combat_roll(&me, dir, roll_real_ms);
@@ -1896,14 +1917,11 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
         };
     } else {
         // Confident Max Payne 3 Shootdodge Dive: athletic low-arc horizontal leap in aiming stance
-        // (zero Euphoria `FallOver` falling!) with pure orthonormal rigid-body tilt into the dive
-        // direction and optional Prone Ground Shooting on landing.
+        // (zero Euphoria `FallOver` falling!) with smooth C2 tilt into the dive direction and
+        // optional 360-degree Prone Ground Shooting on landing.
         let _ = set_posture_mode(&me, 0, 0);
-        let _ = me.set_velocity(Vec3::new(
-            dir.x * phys.h_speed,
-            dir.y * phys.h_speed,
-            phys.up_speed,
-        ));
+        let init_h = compute_smooth_flight_hspeed(phys.h_speed, 0, phys.sustain_game_ms);
+        let _ = me.set_velocity(Vec3::new(dir.x * init_h, dir.y * init_h, phys.up_speed));
         let axis_local = match dir_kind {
             DiveDirKind::Forward => roll_anim::local_axis_for_cardinal(0.0, 1.0),
             DiveDirKind::Right => roll_anim::local_axis_for_cardinal(1.0, 0.0),
@@ -1915,7 +1933,7 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
             axis_local,
             SHOOTDODGE_AIR_ANGLE_RAD,
             SHOOTDODGE_AIR_DROP_Z,
-            130,
+            SHOOTDODGE_LAUNCH_BLEND_MS,
         );
         engine_tag = if pose_ok {
             "shootdodge_prone_rigid4"
@@ -2626,7 +2644,9 @@ fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
                 let _ = set_posture_mode(me, 0, 0);
                 let cam = g.gameplay_camera();
                 if cam.rotation.yaw.is_finite() {
-                    let _ = me.set_heading(cam.rotation.yaw);
+                    let cur_yaw = me.heading().unwrap_or(cam.rotation.yaw);
+                    let next_yaw = smooth_heading_toward(cur_yaw, cam.rotation.yaw, MAX_HEADING_STEP_RAD);
+                    let _ = me.set_heading(next_yaw);
                 }
             }
             st.flight = Some(f);
@@ -2634,14 +2654,15 @@ fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
         }
 
         // Low-profile horizontal crouch glide: tiny initial micro-lift breaks static ground
-        // friction cleanly across all 4 directions without triggering a tall jump animation.
+        // friction cleanly across all 4 directions, with smooth C2 ease-in & ease-out velocity.
         const ROLL_LIFT_MS: u64 = 85;
         let vz = if game_elapsed < ROLL_LIFT_MS {
-            phys.up_speed
+            phys.up_speed * (1.0 - (game_elapsed as f32 / ROLL_LIFT_MS as f32) * 0.5)
         } else {
             v.z.min(0.15)
         };
-        let _ = me.set_velocity(Vec3::new(dir.x * phys.h_speed, dir.y * phys.h_speed, vz));
+        let cur_h = compute_smooth_flight_hspeed(phys.h_speed, game_elapsed, phys.sustain_game_ms);
+        let _ = me.set_velocity(Vec3::new(dir.x * cur_h, dir.y * cur_h, vz));
         st.flight = Some(f);
         return;
     }
@@ -2681,7 +2702,7 @@ fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
                     me,
                     SHOOTDODGE_PRONE_ANGLE_RAD,
                     SHOOTDODGE_PRONE_DROP_Z,
-                    150,
+                    SHOOTDODGE_LANDING_BLEND_MS,
                 );
             }
             // Smooth raycast-guarded prone crawling via Left Stick / WASD while aiming & shooting!
@@ -2762,7 +2783,7 @@ fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
                     me,
                     SHOOTDODGE_PRONE_ANGLE_RAD,
                     SHOOTDODGE_PRONE_DROP_Z,
-                    180,
+                    SHOOTDODGE_LANDING_BLEND_MS,
                 );
             }
         }
@@ -2770,14 +2791,15 @@ fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
         return;
     }
 
-    // Shootdodge Launch & Airborne glide: crisp athletic low horizontal leap (no Euphoria falling).
+    // Shootdodge Launch & Airborne glide: athletic low horizontal leap with smooth C2 speed curve.
     const LIFT_WINDOW_GAME_MS: u64 = 100;
     let vz = if game_elapsed < LIFT_WINDOW_GAME_MS {
-        phys.up_speed
+        phys.up_speed * (1.0 - (game_elapsed as f32 / LIFT_WINDOW_GAME_MS as f32) * 0.45)
     } else {
         v.z.min(0.30)
     };
-    let _ = me.set_velocity(Vec3::new(dir.x * phys.h_speed, dir.y * phys.h_speed, vz));
+    let cur_h = compute_smooth_flight_hspeed(phys.h_speed, game_elapsed, phys.sustain_game_ms);
+    let _ = me.set_velocity(Vec3::new(dir.x * cur_h, dir.y * cur_h, vz));
     st.flight = Some(f);
 }
 
@@ -2880,10 +2902,11 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                 let d = to - from;
                 let max_dz = flight.map_or(0.0, |f| f.max_dz);
                 let (secmo_ok, secmo_zeroed, secmo_orig_w, secmo_norm) = roll_anim::secmo_stats();
+                let (hair_ok, hair_zeroed, hair_orig_w, hair_norm) = roll_anim::hair_stats();
                 let (aim_frames, aim_max_deg, t1_cnt, t2_cnt, t3_cnt, ph_r_tier) =
                     roll_anim::aim_stats();
                 viper::log!(
-                    "dive-and-shoot v{MOD_VERSION}: {} ended (engine={}, pose_frames={}, peak_deg={:.1}, aim_frames={}, aim_max_deg={:.1}, tiers={}/{}/{} phR={}, prone_ms={}, crawl={:.2}m, secmo={}[zeroed={} orig_w={} norm={}]), moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={} [air={} ground={} cw={} fb={} att={}], max_rt={:.2}, dis_atk={:.2}, fire_src={}, wep={:#x})",
+                    "dive-and-shoot v{MOD_VERSION}: {} ended (engine={}, pose_frames={}, peak_deg={:.1}, aim_frames={}, aim_max_deg={:.1}, tiers={}/{}/{} phR={}, prone_ms={}, crawl={:.2}m, secmo={}[zeroed={} orig_w={} norm={}], hair={}[zeroed={} orig_w={} norm={}]), moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={} [air={} ground={} cw={} fb={} att={}], max_rt={:.2}, dis_atk={:.2}, fire_src={}, wep={:#x})",
                     st.sm.style.label(),
                     st.last_engine,
                     st.last_roll_stats.0,
@@ -2900,6 +2923,10 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                     secmo_zeroed,
                     secmo_orig_w,
                     secmo_norm,
+                    if hair_ok { "on" } else { "off" },
+                    hair_zeroed,
+                    hair_orig_w,
+                    hair_norm,
                     Vec3::new(d.x, d.y, 0.0).distance(Vec3::ZERO),
                     max_dz,
                     d.z,
@@ -4292,5 +4319,250 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn v0118_c2_roll_and_shootdodge_transitions_are_continuous_with_bounded_angular_velocity() {
+        // 1. Combat Roll curve `0.0..=1.0` sampled at 60 Hz (`dt = 1/60`):
+        //    - C2 quintic `smootherstep`: zero slope & acceleration at boundaries (`t=0`, `t=1`).
+        //    - Monotonically increasing angle from `0` to `2*PI`, bounded per-step angular velocity.
+        //    - Tuck bell curve `sin(pi*s)^2` starts at 0, peaks at 1.0 at mid-roll, returns to 0.
+        const STEPS: usize = 60;
+        let mut prev = roll_anim::sample_roll_curve(0.0);
+        let mut prev_tuck = roll_anim::sample_roll_tuck(0.0);
+        assert!(prev.angle_rad.abs() < 1e-6);
+        assert!(prev.drop_z.abs() < 1e-6);
+        assert!(prev_tuck.abs() < 1e-6);
+
+        let mut max_d_ang = 0.0f32;
+        let mut max_d_drop = 0.0f32;
+        for i in 1..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            let cur = roll_anim::sample_roll_curve(t);
+            let tuck = roll_anim::sample_roll_tuck(t);
+            let d_ang = cur.angle_rad - prev.angle_rad;
+            let d_drop = (cur.drop_z - prev.drop_z).abs();
+            assert!(d_ang >= -1e-6, "roll angle decreased at step {i}: {d_ang}");
+            // Max derivative of `2*pi * smootherstep(u)` is `2*pi * 1.875 = 11.78 rad/unit`,
+            // so per 1/60 step it must be strictly < 0.21 rad!
+            assert!(d_ang < 0.21, "roll angle jump too large at step {i}: {d_ang}");
+            assert!(d_drop < 0.03, "roll drop_z jump too large at step {i}: {d_drop}");
+            assert!((tuck - prev_tuck).abs() < 0.09);
+            if d_ang > max_d_ang {
+                max_d_ang = d_ang;
+            }
+            if d_drop > max_d_drop {
+                max_d_drop = d_drop;
+            }
+            prev = cur;
+            prev_tuck = tuck;
+        }
+        assert!(max_d_ang > 0.15 && max_d_ang < 0.21);
+        assert!(max_d_drop > 0.005 && max_d_drop < 0.03);
+        assert!((roll_anim::sample_roll_tuck(0.5) - 1.0).abs() < 5e-4);
+        assert!(roll_anim::sample_roll_tuck(1.0).abs() < 1e-4);
+        // Zero boundary velocity at start & end of roll (first & last step < 1e-3 rad).
+        assert!(roll_anim::sample_roll_curve(1.0 / 60.0).angle_rad < 1e-3);
+        assert!(
+            (core::f32::consts::TAU - roll_anim::sample_roll_curve(59.0 / 60.0).angle_rad) < 1e-3
+        );
+
+        // 2. Full Shootdodge phase chain: Launch (0 -> Air) -> Landing (Air -> Prone) -> StandUp (Prone -> 0).
+        //    Verify zero discontinuity across every phase boundary and bounded per-16ms delta!
+        let phases = [
+            (0.0, SHOOTDODGE_AIR_ANGLE_RAD, 0.0, SHOOTDODGE_AIR_DROP_Z, SHOOTDODGE_LAUNCH_BLEND_MS),
+            (
+                SHOOTDODGE_AIR_ANGLE_RAD,
+                SHOOTDODGE_PRONE_ANGLE_RAD,
+                SHOOTDODGE_AIR_DROP_Z,
+                SHOOTDODGE_PRONE_DROP_Z,
+                SHOOTDODGE_LANDING_BLEND_MS,
+            ),
+            (SHOOTDODGE_PRONE_ANGLE_RAD, 0.0, SHOOTDODGE_PRONE_DROP_Z, 0.0, STANDUP_DURATION_MS),
+        ];
+        let mut last = roll_anim::RigidPoseSample { angle_rad: 0.0, drop_z: 0.0 };
+        for (sa, ta, sd, td, dur_ms) in phases {
+            // Check exact C0 continuity right at boundary `u = 0.0`.
+            let at0 = roll_anim::sample_pose_interp(sa, ta, sd, td, 0.0);
+            assert!((at0.angle_rad - last.angle_rad).abs() < 1e-5);
+            assert!((at0.drop_z - last.drop_z).abs() < 1e-5);
+            let n = (dur_ms / 16).max(1) as usize;
+            for step in 1..=n {
+                let u = step as f32 / n as f32;
+                let cur = roll_anim::sample_pose_interp(sa, ta, sd, td, u);
+                assert!((cur.angle_rad - last.angle_rad).abs() < 0.25);
+                assert!((cur.drop_z - last.drop_z).abs() < 0.08);
+                last = cur;
+            }
+        }
+        assert!(last.angle_rad.abs() < 1e-5 && last.drop_z.abs() < 1e-5);
+    }
+
+    #[test]
+    fn v0118_tucked_combat_roll_preserves_bone_lengths_joint_continuity_and_folds_anatomically() {
+        use viper::facial::TransformV;
+        use viper_rt::layout::game::native_mesh as nm;
+
+        // 13-bone humanoid skeleton covering all 8 tiers (0..=7):
+        // 0:Pelvis(0), 1:Spine1(1), 2:Spine3(2), 3:Spine4(3), 4:Head(3),
+        // 5:L_Hand(3), 6:R_Hand(3), 7:PH_R_Hand(3),
+        // 8:L_Thigh(4), 9:L_Calf(5), 10:L_Foot(5),
+        // 11:R_Thigh(6), 12:R_Calf(7)
+        const N: usize = 13;
+        let tiers: [u8; N] = [0, 1, 2, 3, 3, 3, 3, 3, 4, 5, 5, 6, 7];
+        let rest_pos: [[f32; 3]; N] = [
+            [0.0, 0.0, 0.045],    // 0 Pelvis
+            [0.0, 0.0, 0.16],     // 1 Spine1
+            [0.0, 0.0, 0.40],     // 2 Spine3
+            [0.0, 0.0, 0.50],     // 3 Spine4
+            [0.0, 0.02, 0.68],    // 4 Head
+            [-0.08, 0.48, 0.46],  // 5 L_Hand
+            [0.06, 0.52, 0.46],   // 6 R_Hand
+            [0.06, 0.64, 0.47],   // 7 PH_R_Hand
+            [-0.10, 0.0, -0.02],  // 8 L_Thigh
+            [-0.10, 0.0, -0.46],  // 9 L_Calf
+            [-0.10, 0.0, -0.90],  // 10 L_Foot
+            [0.10, 0.0, -0.02],   // 11 R_Thigh
+            [0.10, 0.0, -0.46],   // 12 R_Calf
+        ];
+        let dist = |a: [f32; 3], b: [f32; 3]| -> f32 {
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        };
+
+        // Check anatomical tuck at `angle = 0, tuck = 1.0`:
+        // - L_Calf (knee) must swing FORWARD (+Y) and UP (+Z) relative to standing!
+        // - L_Foot (heel) must tuck closer to Pelvis than standing!
+        // - Head must curl slightly FORWARD (+Y) toward knees!
+        let flat_tuck = roll_anim::compute_tucked_roll_tier_xforms(
+            [-1.0, 0.0, 0.0],
+            roll_anim::RigidPoseSample { angle_rad: 0.0, drop_z: 0.0 },
+            1.0,
+            rest_pos[1],
+            rest_pos[2],
+            rest_pos[3],
+            rest_pos[8],
+            rest_pos[9],
+            rest_pos[11],
+            rest_pos[12],
+        );
+        let knee_tucked = flat_tuck[4].apply_point(rest_pos[9]);
+        let foot_tucked = flat_tuck[5].apply_point(rest_pos[10]);
+        let head_tucked = flat_tuck[3].apply_point(rest_pos[4]);
+        assert!(knee_tucked[1] > 0.25, "tucked knee must swing forward (+Y), got {:?}", knee_tucked);
+        assert!(knee_tucked[2] > rest_pos[9][2] + 0.10, "tucked knee must lift up (+Z)");
+        assert!(
+            dist(foot_tucked, rest_pos[0]) < dist(rest_pos[10], rest_pos[0]) - 0.25,
+            "tucked heel must pull tightly toward pelvis"
+        );
+        assert!(head_tucked[1] > rest_pos[4][1] + 0.12, "tucked head must curl forward (+Y)");
+
+        // Across all 4 roll directions and mid-roll progress points, verify exact bone lengths &
+        // zero joint gaps at all 7 articulated joints!
+        let axes = [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 1.0, 0.0]];
+        let mut raw = vec![0u8; (2 * N + 2) * nm::TRANSFORM_V_SIZE];
+        let obj_base = (N + 1) * nm::TRANSFORM_V_SIZE;
+        let read_p = |buf: &[u8], slot: usize| -> [f32; 3] {
+            let xf = unsafe {
+                core::ptr::read_unaligned(
+                    buf.as_ptr().add(obj_base + slot * nm::TRANSFORM_V_SIZE) as *const TransformV,
+                )
+            };
+            [xf.trans[0], xf.trans[1], xf.trans[2]]
+        };
+
+        let bone_pairs = [
+            (1, 2),  // Spine1 -> Spine3
+            (2, 3),  // Spine3 -> Spine4
+            (3, 4),  // Spine4 -> Head
+            (5, 6),  // Two-handed grip L_Hand <-> R_Hand
+            (6, 7),  // R_Hand <-> PH_R_Hand (weapon)
+            (8, 9),  // L_Thigh -> L_Calf (femur length)
+            (9, 10), // L_Calf -> L_Foot (tibia length)
+            (11, 12), // R_Thigh -> R_Calf
+        ];
+
+        for axis in axes {
+            for &prog in &[0.25f32, 0.50, 0.75] {
+                for slot in 0..N {
+                    let xf = TransformV {
+                        rot: [0.0, 0.0, 0.0, 1.0],
+                        trans: [rest_pos[slot][0], rest_pos[slot][1], rest_pos[slot][2], 0.0],
+                        scale: [1.0, 1.0, 1.0, 0.0],
+                    };
+                    unsafe {
+                        core::ptr::write_unaligned(
+                            raw.as_mut_ptr().add(obj_base + slot * nm::TRANSFORM_V_SIZE)
+                                as *mut TransformV,
+                            xf,
+                        );
+                    }
+                }
+                let sample = roll_anim::sample_roll_curve(prog);
+                let tuck = roll_anim::sample_roll_tuck(prog);
+                assert!(unsafe {
+                    roll_anim::apply_tucked_roll_pose_to_buffer(
+                        raw.as_mut_ptr() as usize,
+                        N,
+                        axis,
+                        sample,
+                        tuck,
+                        &tiers,
+                        1,
+                        2,
+                        3,
+                        8,
+                        9,
+                        11,
+                        12,
+                    )
+                });
+                for &(a, b) in &bone_pairs {
+                    let d0 = dist(rest_pos[a], rest_pos[b]);
+                    let d1 = dist(read_p(&raw, a), read_p(&raw, b));
+                    assert!(
+                        (d1 - d0).abs() < 1e-5,
+                        "tucked roll stretched bone ({a},{b}) by {:.6}m at prog={prog}",
+                        (d1 - d0).abs()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v0118_hair_sim_suppression_gating_and_exp_smoothing_and_flight_envelope() {
+        // 1. Hair simulation suppression activates ONLY for the local player's active skeleton.
+        let player_skel = 0x1234_5678usize;
+        let npc_skel = 0x8765_4321usize;
+        assert!(!roll_anim::should_suppress_hair_sim(0, player_skel, player_skel));
+        assert!(!roll_anim::should_suppress_hair_sim(1, 0, player_skel));
+        assert!(!roll_anim::should_suppress_hair_sim(1, player_skel, npc_skel));
+        assert!(roll_anim::should_suppress_hair_sim(1, player_skel, player_skel));
+        assert!(roll_anim::should_suppress_hair_sim(2, player_skel, player_skel));
+
+        // 2. Exponential smoothing math accuracy & smooth convergence.
+        for &x in &[0.0f32, 0.1, 0.5, 1.0, 2.5, 5.0] {
+            let got = roll_anim::exp_neg_f32(x);
+            let expected = (-x).exp();
+            assert!((got - expected).abs() < 2e-4, "exp_neg({x})={got}, expected={expected}");
+        }
+        let mut dir = [0.0f32, 1.0, 0.0];
+        let target = [0.0f32, -1.0, 0.0]; // 180-deg flip!
+        let alpha = roll_anim::exp_smooth_alpha(18.0, 1.0 / 60.0);
+        for _ in 0..30 {
+            let next = roll_anim::smooth_vec3_dir(dir, target, alpha);
+            let len = (next[0] * next[0] + next[1] * next[1] + next[2] * next[2]).sqrt();
+            assert!((len - 1.0).abs() < 1e-4, "smoothed aim dir must stay unit length");
+            dir = next;
+        }
+        assert!(dir[1] < -0.95, "180-deg smoothed aim must converge smoothly, got {dir:?}");
+
+        // 3. Smooth flight horizontal speed envelope: soft ramp-in, plateau, smooth ease-out.
+        let s0 = compute_smooth_flight_hspeed(8.0, 0, 480);
+        let s_mid = compute_smooth_flight_hspeed(8.0, 200, 480);
+        let s_end = compute_smooth_flight_hspeed(8.0, 480, 480);
+        assert!(s0 > 4.5 && s0 < 6.0, "soft ramp-in expected, got {s0}");
+        assert!((s_mid - 8.0).abs() < 1e-4, "full cruise expected mid-flight, got {s_mid}");
+        assert!(s_end > 1.5 && s_end < 3.0, "smooth ease-out expected at landing, got {s_end}");
     }
 }
