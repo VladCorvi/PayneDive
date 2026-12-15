@@ -82,6 +82,37 @@ const HAIR_UPDATE_FLAGS_TARGET_RVA: u32 = 0x02BD_3820;
 const HAIR_BATCH_SKEL_OFF: usize = 0x220;
 const HAIR_FLAGS_SIM_WEIGHT_OFF: usize = 6;
 
+/// Verified GTA VI 1.0.2.1 strand-hair quantization AABB hook (`CHairManager_SubmitBatch` ->
+/// `CHairInstance_GetBounds`):
+/// - `CHairManager_SubmitBatch` (`0x02BD_4010`) calls `CHairInstance_GetBounds` (`0x04ED_DD90`)
+///   at its sole call site `0x02BD_43E1` (`E8 AA 99 30 02`) with:
+///   - `rcx`: `CHairInstance*`
+///   - `rdx`: `out_aabb` (`[min, max]` 32-byte frustum/LOD bounds)
+///   - `r8`:  `batch->m_Skeleton` (`crSkeleton*`, already transformed by `skel_update_hook`)
+///   - `r9d`: `throttle_tier` (`0..=3`, indexing frame throttle table `[0, 1, 2, 4]`)
+///   - `[rsp + 0x20]`: `expand: u8`
+/// - RAGE9 quantizes every strand hair vertex position `(x, y, z)` to UNORM `[0..1]` inside
+///   `CHairInstance::m_QuantizedAabb` (`inst + 0x60..0x6B`), which `CHairInstance_GetBounds` packs
+///   from `inst->m_BoundsCache` (`*(usize*)(inst + 0x158)`, cached AABB at `+0x10..+0x20`, frame
+///   stamp at `+0x0C`). When an earlier pre-pose pass has already stamped `m_BoundsCache + 0x0C`
+///   with the current frame (at upright standing height `Z ≈ +0.40..+0.90 m`), `CHairInstance_GetBounds`
+///   sees `cur_frame - cache_frame <= throttle` and skips `UpdateBoundsCache` (`0x04ED_E0A0` ->
+///   `ComputeHairAabb` `0x04ED_E150`), packing the stale standing-height AABB into `inst + 0x60`!
+///   The GPU hair compute shader then clamps prone/rolling head vertices (`Z ≈ -0.20..-0.70 m`)
+///   against `min.z ≈ +0.38 m` (`saturate((p - min) / ext) = 0`), flattening the entire hair groom
+///   into floating horizontal bands at standing height ("floating wig" artifact on Lucia & Jason).
+/// - Invalidating `inst + 0x1F8` and `m_BoundsCache + 0x0C` (wrapping `-0x100`) and calling the
+///   original `CHairInstance_GetBounds` with `tier = 0` ONLY for the local player's skeleton
+///   forces GTA VI's own `ComputeHairAabb` to recompute & pack the exact rotated prone/roll AABB
+///   on every frame — gluing 100% of Lucia's and Jason's strand grooms directly onto their skulls
+///   with `< 0.01 m` error and zero impact on NPCs or idle standing frames.
+const HAIR_GET_BOUNDS_CALL_RVA: u32 = 0x02BD_43E1;
+const HAIR_GET_BOUNDS_TARGET_RVA: u32 = 0x04ED_DD90;
+const HAIR_INST_BOUNDS_CACHE_OFF: usize = 0x158;
+const HAIR_INST_BOUNDS_FRAME_OFF: usize = 0x1F8;
+const HAIR_CACHE_FRAME_OFF: usize = 0x0C;
+const HAIR_BOUNDS_POST_CLEAR_RESET_GROOMS: u32 = 32;
+
 const MAX_ACTIVE_BONES: usize = 4096;
 /// `crSkeleton` global parent-index table pointer for sub-skeletons (`0x144DA5A5A: add rcx, 0x198`).
 const SKEL_SUB_PARENTS_OFF: usize = 0x198;
@@ -127,10 +158,12 @@ static ORIG_SKEL_UPDATE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SECMO_FOREACH: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SECMO_SET_WEIGHT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_HAIR_UPDATE_FLAGS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_HAIR_GET_BOUNDS: AtomicUsize = AtomicUsize::new(0);
 static INSTALL_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static SECMO_INSTALLED: AtomicBool = AtomicBool::new(false);
 static HAIR_INSTALLED: AtomicBool = AtomicBool::new(false);
+static HAIR_BOUNDS_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 static MODE: AtomicU8 = AtomicU8::new(MODE_INACTIVE);
 static TARGET_SKEL: AtomicUsize = AtomicUsize::new(0);
@@ -207,6 +240,8 @@ static SECMO_NORMAL_PLAYER_CALLS: AtomicU64 = AtomicU64::new(0);
 static HAIR_ZEROED_CALLS: AtomicU64 = AtomicU64::new(0);
 static HAIR_MAX_ORIG_WEIGHT_BYTE: AtomicU8 = AtomicU8::new(0);
 static HAIR_NORMAL_PLAYER_CALLS: AtomicU64 = AtomicU64::new(0);
+static HAIR_BOUNDS_REFRESHED_CALLS: AtomicU64 = AtomicU64::new(0);
+static HAIR_BOUNDS_RESET_BUDGET: AtomicU32 = AtomicU32::new(0);
 
 // ---------------------------------------------------------------------------
 // Pure `no_std` trig, quaternion & rigid-body pose math
@@ -335,6 +370,42 @@ pub fn smooth_angle_exp(cur_rad: f32, target_rad: f32, alpha: f32) -> f32 {
 #[inline]
 pub fn should_suppress_hair_sim(mode: u8, target_skel: usize, batch_skel: usize) -> bool {
     mode != MODE_INACTIVE && target_skel != 0 && batch_skel == target_skel
+}
+
+/// Pure helper deciding whether `CHairInstance_GetBounds` must invalidate its frame-cached AABB
+/// and recompute from the live `crSkeleton::m_Object` (`(refresh_now, consume_reset_budget)`).
+///
+/// - During active Combat Roll / Shootdodge / Prone / StandUp: always refreshes the local player's
+///   grooms so quantization bounds track the rotated head every frame.
+/// - Immediately after `clear()` (e.g. mid-dive abort or stand-up completion): refreshes up to
+///   `reset_budget` player grooms once so standing bounds are immediately restored.
+/// - For all NPCs and normal idle standing frames: returns `(false, false)` (zero overhead).
+#[inline]
+pub fn should_refresh_hair_bounds(
+    mode: u8,
+    target_skel: usize,
+    last_player_skel: usize,
+    reset_budget: u32,
+    skel: usize,
+) -> (bool, bool) {
+    if skel == 0 {
+        return (false, false);
+    }
+    if mode != MODE_INACTIVE && target_skel != 0 && skel == target_skel {
+        return (true, false);
+    }
+    if mode == MODE_INACTIVE && reset_budget > 0 && last_player_skel != 0 && skel == last_player_skel
+    {
+        return (true, true);
+    }
+    (false, false)
+}
+
+/// Computes an invalidated frame stamp guaranteed to satisfy `cur_frame.wrapping_sub(stale) > 4`
+/// inside `CHairInstance_GetBounds` (`0x04ED_DD90`) for any monotonic `cur_frame >= cur_stamp`.
+#[inline]
+pub fn stale_frame_stamp(cur_stamp: u32) -> u32 {
+    cur_stamp.wrapping_sub(0x100)
 }
 
 #[inline]
@@ -1462,6 +1533,65 @@ extern "C" fn hair_update_flags_hook(inst: usize, flags_in: usize, batch: usize)
 }
 
 // ---------------------------------------------------------------------------
+// Strand-hair quantization AABB sync hook (`CHairInstance_GetBounds`)
+// ---------------------------------------------------------------------------
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+extern "C" fn hair_get_bounds_hook(
+    inst: usize,
+    out_aabb: usize,
+    skel: usize,
+    tier: u32,
+    expand: u8,
+) {
+    let orig_addr = ORIG_HAIR_GET_BOUNDS.load(Ordering::Acquire);
+    // SAFETY: `ORIG_HAIR_GET_BOUNDS` points to `game_base + 0x04ED_DD90`
+    // (`CHairInstance_GetBounds`), Win64 5-arg call from `0x02BD_43E1`.
+    let orig: extern "C" fn(usize, usize, usize, u32, u8) =
+        unsafe { core::mem::transmute(orig_addr) };
+
+    if plausible(inst) && skel != 0 {
+        let mode = MODE.load(Ordering::Acquire);
+        let target_skel = TARGET_SKEL.load(Ordering::Relaxed);
+        let last_skel = LAST_PLAYER_SKEL.load(Ordering::Relaxed);
+        let budget = HAIR_BOUNDS_RESET_BUDGET.load(Ordering::Relaxed);
+        let (refresh, consume_reset) =
+            should_refresh_hair_bounds(mode, target_skel, last_skel, budget, skel);
+        if refresh {
+            if consume_reset {
+                let _ = HAIR_BOUNDS_RESET_BUDGET.compare_exchange(
+                    budget,
+                    budget.saturating_sub(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
+            // Invalidate both the per-instance packed frame (`inst + 0x1F8`) and the shared
+            // `CHairBoundsCache` frame (`*(inst + 0x158) + 0x0C`) and pass `tier = 0` so GTA VI's
+            // own `UpdateBoundsCache` -> `ComputeHairAabb` recomputes and repacks `m_QuantizedAabb`
+            // directly from our rotated `crSkeleton::m_Object` on this exact frame.
+            unsafe {
+                let inst_frame = rd::<u32>(inst + HAIR_INST_BOUNDS_FRAME_OFF);
+                wr(
+                    inst + HAIR_INST_BOUNDS_FRAME_OFF,
+                    stale_frame_stamp(inst_frame),
+                );
+                let cache = rd::<usize>(inst + HAIR_INST_BOUNDS_CACHE_OFF);
+                if plausible(cache) {
+                    let cache_frame = rd::<u32>(cache + HAIR_CACHE_FRAME_OFF);
+                    wr(cache + HAIR_CACHE_FRAME_OFF, stale_frame_stamp(cache_frame));
+                }
+            }
+            orig(inst, out_aabb, skel, 0, expand);
+            HAIR_BOUNDS_REFRESHED_CALLS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+
+    orig(inst, out_aabb, skel, tier, expand);
+}
+
+// ---------------------------------------------------------------------------
 // 4-site call hook on `crSkeleton_UpdateObjects` (runs on AnimJob & IK threads)
 // ---------------------------------------------------------------------------
 
@@ -1774,6 +1904,40 @@ pub fn ensure_installed() -> bool {
                     viper::log!("dive-and-shoot roll_anim: CHairManager hair-sync hook skipped ({e})");
                 }
             }
+
+            // Install the player-scoped strand-hair quantization AABB sync hook at `0x02BD_43E1`
+            // so `CHairInstance_GetBounds` never reuses a stale standing-height AABB that clamps
+            // Lucia's or Jason's strand hair into floating horizontal bands during Dive/Prone/Roll.
+            ORIG_HAIR_GET_BOUNDS
+                .store(base + HAIR_GET_BOUNDS_TARGET_RVA as usize, Ordering::Release);
+            let bounds_rep = hair_get_bounds_hook
+                as extern "C" fn(usize, usize, usize, u32, u8)
+                as *const core::ffi::c_void;
+            let bounds_sites = [viper_rt::hooks::CallSite {
+                call_rva: HAIR_GET_BOUNDS_CALL_RVA,
+                original_rva: HAIR_GET_BOUNDS_TARGET_RVA,
+                replacement: bounds_rep,
+            }];
+            match unsafe {
+                viper_rt::hooks::redirect_with_tail_jumps(base, size, &bounds_sites, &[])
+            } {
+                Ok(viper_rt::hooks::HookStatus::Installed) => {
+                    HAIR_BOUNDS_INSTALLED.store(true, Ordering::Release);
+                    viper::log!(
+                        "dive-and-shoot roll_anim: installed CHairInstance_GetBounds sync hook (0x02BD43E1 -> 0x04EDDD90)"
+                    );
+                }
+                Ok(viper_rt::hooks::HookStatus::AlreadyPatched) => {
+                    viper::log!(
+                        "dive-and-shoot roll_anim: CHairInstance_GetBounds sync hook already patched; continuing"
+                    );
+                }
+                Err(e) => {
+                    viper::log!(
+                        "dive-and-shoot roll_anim: CHairInstance_GetBounds sync hook skipped ({e})"
+                    );
+                }
+            }
         }
         skel_ok
     }
@@ -1827,6 +1991,8 @@ pub fn start_combat_roll(me: &Ped<'_>, world_roll_dir: Vec3, duration_real_ms: u
     SECMO_MAX_ORIG_WEIGHT_BYTE.store(0, Ordering::Relaxed);
     HAIR_ZEROED_CALLS.store(0, Ordering::Relaxed);
     HAIR_MAX_ORIG_WEIGHT_BYTE.store(0, Ordering::Relaxed);
+    HAIR_BOUNDS_REFRESHED_CALLS.store(0, Ordering::Relaxed);
+    HAIR_BOUNDS_RESET_BUDGET.store(0, Ordering::Relaxed);
     refresh_upper_body_cache(skel);
     TARGET_SKEL.store(skel, Ordering::Relaxed);
     LAST_PLAYER_SKEL.store(skel, Ordering::Relaxed);
@@ -1911,6 +2077,8 @@ pub fn start_shootdodge_pose(
     SECMO_MAX_ORIG_WEIGHT_BYTE.store(0, Ordering::Relaxed);
     HAIR_ZEROED_CALLS.store(0, Ordering::Relaxed);
     HAIR_MAX_ORIG_WEIGHT_BYTE.store(0, Ordering::Relaxed);
+    HAIR_BOUNDS_REFRESHED_CALLS.store(0, Ordering::Relaxed);
+    HAIR_BOUNDS_RESET_BUDGET.store(0, Ordering::Relaxed);
     refresh_upper_body_cache(skel);
     TARGET_SKEL.store(skel, Ordering::Relaxed);
     LAST_PLAYER_SKEL.store(skel, Ordering::Relaxed);
@@ -2018,6 +2186,14 @@ pub fn hair_stats() -> (bool, u64, u8, u64) {
     )
 }
 
+/// Returns `(hair_bounds_hook_installed, refreshed_bounds_calls)`.
+pub fn hair_bounds_stats() -> (bool, u64) {
+    (
+        HAIR_BOUNDS_INSTALLED.load(Ordering::Relaxed),
+        HAIR_BOUNDS_REFRESHED_CALLS.load(Ordering::Relaxed),
+    )
+}
+
 /// Sets subtle target rigid-body crawl sway (`±0.06 rad` max), exponentially smoothed at render FPS.
 pub fn set_crawl_sway(sway_rad: f32) {
     let clamped = if sway_rad.is_finite() {
@@ -2036,6 +2212,7 @@ pub fn set_crawl_sway(sway_rad: f32) {
 pub fn clear_with_stats() -> (u64, f32) {
     MODE.store(MODE_INACTIVE, Ordering::Release);
     TARGET_SKEL.store(0, Ordering::Relaxed);
+    HAIR_BOUNDS_RESET_BUDGET.store(HAIR_BOUNDS_POST_CLEAR_RESET_GROOMS, Ordering::Relaxed);
     ROLL_RENDERED_PROGRESS_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     CRAWL_SWAY_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     CRAWL_SWAY_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);

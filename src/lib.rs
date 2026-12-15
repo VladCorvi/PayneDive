@@ -2903,10 +2903,11 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                 let max_dz = flight.map_or(0.0, |f| f.max_dz);
                 let (secmo_ok, secmo_zeroed, secmo_orig_w, secmo_norm) = roll_anim::secmo_stats();
                 let (hair_ok, hair_zeroed, hair_orig_w, hair_norm) = roll_anim::hair_stats();
+                let (hb_ok, hb_refreshed) = roll_anim::hair_bounds_stats();
                 let (aim_frames, aim_max_deg, t1_cnt, t2_cnt, t3_cnt, ph_r_tier) =
                     roll_anim::aim_stats();
                 viper::log!(
-                    "dive-and-shoot v{MOD_VERSION}: {} ended (engine={}, pose_frames={}, peak_deg={:.1}, aim_frames={}, aim_max_deg={:.1}, tiers={}/{}/{} phR={}, prone_ms={}, crawl={:.2}m, secmo={}[zeroed={} orig_w={} norm={}], hair={}[zeroed={} orig_w={} norm={}]), moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={} [air={} ground={} cw={} fb={} att={}], max_rt={:.2}, dis_atk={:.2}, fire_src={}, wep={:#x})",
+                    "dive-and-shoot v{MOD_VERSION}: {} ended (engine={}, pose_frames={}, peak_deg={:.1}, aim_frames={}, aim_max_deg={:.1}, tiers={}/{}/{} phR={}, prone_ms={}, crawl={:.2}m, secmo={}[zeroed={} orig_w={} norm={}], hair={}[zeroed={} orig_w={} norm={}], hbounds={}[refreshed={}]), moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={} [air={} ground={} cw={} fb={} att={}], max_rt={:.2}, dis_atk={:.2}, fire_src={}, wep={:#x})",
                     st.sm.style.label(),
                     st.last_engine,
                     st.last_roll_stats.0,
@@ -2927,6 +2928,8 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                     hair_zeroed,
                     hair_orig_w,
                     hair_norm,
+                    if hb_ok { "on" } else { "off" },
+                    hb_refreshed,
                     Vec3::new(d.x, d.y, 0.0).distance(Vec3::ZERO),
                     max_dz,
                     d.z,
@@ -4564,5 +4567,58 @@ mod tests {
         assert!(s0 > 4.5 && s0 < 6.0, "soft ramp-in expected, got {s0}");
         assert!((s_mid - 8.0).abs() < 1e-4, "full cruise expected mid-flight, got {s_mid}");
         assert!(s_end > 1.5 && s_end < 3.0, "smooth ease-out expected at landing, got {s_end}");
+    }
+
+    #[test]
+    fn v0119_hair_bounds_cache_invalidation_and_gating() {
+        let player_skel = 0x1234_5678usize;
+        let npc_skel = 0x8765_4321usize;
+
+        // Active pose (Combat Roll = 1, Shootdodge/Prone/StandUp = 2): refreshes ONLY player_skel.
+        assert_eq!(
+            roll_anim::should_refresh_hair_bounds(1, player_skel, player_skel, 0, player_skel),
+            (true, false)
+        );
+        assert_eq!(
+            roll_anim::should_refresh_hair_bounds(2, player_skel, player_skel, 0, player_skel),
+            (true, false)
+        );
+        assert_eq!(
+            roll_anim::should_refresh_hair_bounds(2, player_skel, player_skel, 32, npc_skel),
+            (false, false)
+        );
+        assert_eq!(
+            roll_anim::should_refresh_hair_bounds(2, player_skel, player_skel, 32, 0),
+            (false, false)
+        );
+
+        // Inactive with post-clear reset budget > 0: refreshes player_skel once per groom and consumes budget.
+        assert_eq!(
+            roll_anim::should_refresh_hair_bounds(0, 0, player_skel, 12, player_skel),
+            (true, true)
+        );
+        assert_eq!(
+            roll_anim::should_refresh_hair_bounds(0, 0, player_skel, 12, npc_skel),
+            (false, false)
+        );
+        // Idle standing (budget == 0): zero-overhead passthrough even for player_skel.
+        assert_eq!(
+            roll_anim::should_refresh_hair_bounds(0, 0, player_skel, 0, player_skel),
+            (false, false)
+        );
+
+        // Stale frame stamp guarantees `cur_frame.wrapping_sub(stale) > 4` across all frames including 0 and u32::MAX.
+        for &cur_frame in &[0u32, 1, 4, 255, 256, 1494, 0xFFFF_FFFE, u32::MAX] {
+            let stale = roll_anim::stale_frame_stamp(cur_frame);
+            assert!(
+                cur_frame.wrapping_sub(stale) > 4,
+                "stale stamp for frame {cur_frame} failed: diff={}",
+                cur_frame.wrapping_sub(stale)
+            );
+            // Even if cache was already 1..3 frames behind cur_frame, invalidating still yields diff > 4.
+            let behind = cur_frame.wrapping_sub(2);
+            let stale_behind = roll_anim::stale_frame_stamp(behind);
+            assert!(cur_frame.wrapping_sub(stale_behind) > 4);
+        }
     }
 }

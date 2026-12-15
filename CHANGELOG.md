@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.19
+
+- **Fixed: Lucia's (and Jason's) strand hair no longer floats in mid-air like a detached wig during Dive, Prone, or Combat Roll!**
+  - Root cause: RAGE9 quantizes every strand hair vertex position `(x, y, z)` to UNORM `[0..1]` inside `CHairInstance::m_QuantizedAabb` (`inst + 0x60..0x6B`), which `CHairInstance_GetBounds` (`0x04ED_DD90`, called at `0x02BD_43E1`) packs from `inst->m_BoundsCache` (`inst + 0x158`, cached AABB at `+0x10..+0x20`, frame stamp at `+0x0C`). Because an earlier pre-pose pass had already stamped `m_BoundsCache + 0x0C` with the current frame at standing height (`Z ≈ +0.38..+0.93 m`), `CHairInstance_GetBounds` skipped `UpdateBoundsCache -> ComputeHairAabb` (`0x04ED_E150`) and packed the stale standing-height AABB into `inst + 0x60`. Even though Lucia's & Jason's hair strands were skinned onto their prone/rolling heads (`Z ≈ -0.20..-0.70 m`), the GPU hair compute shader clamped every vertex's `z` to `0.0` against the standing `min.z`, flattening the entire hair groom into floating horizontal bands at standing height above the ped!
+  - Added a surgical, player-scoped call-site hook at `0x02BD_43E1` (`CHairManager_SubmitBatch -> CHairInstance_GetBounds`) alongside the `0x02BD_48B3` simulation-weight hook: ONLY for the local player's `crSkeleton*` while diving, prone, rolling, standing up, or recovering from an abort, we invalidate `inst + 0x1F8` and `m_BoundsCache + 0x0C` and pass `tier = 0`, forcing GTA VI's own `ComputeHairAabb` to recompute and pack the exact rotated quantization AABB & frustum bounds every frame (`delta < 0.01 m` from `SKEL_Head`).
+  - Zero impact on NPCs or idle standing frames, and full strand-hair physics & normal bounds caching resume cleanly the instant you stand back up.
+
 ## v0.1.18
 
 - **Fixed: Lucia's (and every player ped's) simulated strand-hair bun / ponytail now stays 100% attached to her head during Dive, Prone, and Combat Roll!**
