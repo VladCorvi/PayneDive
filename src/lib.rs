@@ -118,6 +118,32 @@ const ROLL_ARREST_VEL_SCALE: f32 = 0.20;
 const ROLL_STABILIZE_GAME_MS: u64 = 120;
 const ROLL_STABILIZE_MAX_HSPEED: f32 = 1.4;
 
+// Combat Roll root-motion ground travel & obstacle/terrain safety guards (v0.1.21).
+/// Target horizontal displacement (m) covered by a full 360-degree Combat Roll per `DivePower`
+/// preset, calibrated to GTA V (`CTaskCombatRoll`) and Max Payne 3 combat rolls (~2.2-2.8 m).
+const ROLL_TRAVEL_SHORT_M: f32 = 2.00;
+const ROLL_TRAVEL_NORMAL_M: f32 = 2.55;
+const ROLL_TRAVEL_LONG_M: f32 = 3.10;
+/// Minimum horizontal clearance (m) preserved from walls, cars, cover barriers, and NPCs
+/// (ped capsule radius ~0.35 m + 0.10 m margin) so rolling never clips into solid geometry.
+const ROLL_CAPSULE_CLEARANCE_M: f32 = 0.45;
+/// Waist (`~0.70 m` above ground) and chest (`~1.20 m` above ground) horizontal collision probe
+/// offsets relative to `ped_pos.z` (`~0.95 m` above ground).
+const ROLL_RAY_WAIST_Z_OFF: f32 = -0.25;
+const ROLL_RAY_CHEST_Z_OFF: f32 = 0.25;
+/// Static map surface normal Z above which a hit is treated as a walkable uphill ramp/slope
+/// rather than a vertical wall (~49 deg max walkable incline).
+const ROLL_WALKABLE_NORMAL_Z: f32 = 0.65;
+/// Maximum single-step ground rise (m) accepted during Combat Roll (clears curbs & stairs while
+/// stopping cleanly against waist-high planters/tables/ledges).
+const ROLL_MAX_STEP_UP_M: f32 = 0.45;
+/// Maximum single-step downward ground snap (m) before treating the roll as going off a ledge
+/// (preserves Z and hands off to gravity instead of teleporting downward).
+const ROLL_MAX_SNAP_DOWN_M: f32 = 0.55;
+/// Maximum collision-checked horizontal micro-step (m) per sub-step (prevents wall tunneling
+/// during frame hitches without dropping total roll distance).
+const ROLL_SUBSTEP_MAX_M: f32 = 0.25;
+
 // Timing constants (game-time milliseconds during active dive; prone/standup/cooldown are real-time ms).
 const LAUNCH_DURATION_MS: u64 = 120;
 const SHOOTDODGE_AIRBORNE_END_MS: u64 = 620;
@@ -420,6 +446,15 @@ impl DivePower {
             Self::Normal => "Normal",
             Self::Long => "Long",
             Self::Short => "Short",
+        }
+    }
+
+    /// Target horizontal root-motion travel distance (m) covered across a full Combat Roll.
+    fn roll_travel_distance_m(self) -> f32 {
+        match self {
+            Self::Short => ROLL_TRAVEL_SHORT_M,
+            Self::Normal => ROLL_TRAVEL_NORMAL_M,
+            Self::Long => ROLL_TRAVEL_LONG_M,
         }
     }
 
@@ -826,6 +861,215 @@ fn compute_roll_stabilize_velocity(vel: Vec3, max_hspeed: f32) -> Option<Vec3> {
     let k = max_hspeed / h;
     let vz = if vel.z.is_finite() { vel.z.min(0.0) } else { 0.0 };
     Some(Vec3::new(vel.x * k, vel.y * k, vz))
+}
+
+/// Normalized cumulative Combat Roll travel curve `S(t) in [0.0, 1.0]` over roll progress
+/// `t in [0.0, 1.0]`: cubic Hermite smoothstep `3t^2 - 2t^3`.
+///
+/// Matches real GTA V / Max Payne 3 combat-roll kinematics:
+/// - `S(0) = 0`, `S'(0) = 0`: crisp, jolt-free push-off as the shoulder tucks.
+/// - `S'(0.5) = 1.50`: athletic fast mid-roll glide (~8.3 m/s peak on Normal) without teleporting.
+/// - `S(1) = 1`, `S'(1) = 0`: smooth deceleration right as the feet plant at 360 degrees.
+fn roll_travel_curve(t: f32) -> f32 {
+    if !t.is_finite() {
+        return 0.0;
+    }
+    let u = t.clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Instantaneous horizontal Combat Roll speed (m/s) matching the analytical derivative of
+/// [`roll_travel_curve`]: `total_dist_m * 6 * t * (1 - t) / duration_s`.
+fn roll_travel_speed_mps(total_dist_m: f32, t: f32, duration_ms: u64) -> f32 {
+    if !total_dist_m.is_finite() || total_dist_m <= 0.0 || !t.is_finite() {
+        return 0.0;
+    }
+    let dur_s = (duration_ms.max(150) as f32) * 0.001;
+    let u = t.clamp(0.0, 1.0);
+    let deriv = 6.0 * u * (1.0 - u);
+    (total_dist_m * deriv / dur_s).max(0.0)
+}
+
+/// Exact incremental horizontal displacement (m) for a Combat Roll advancing from `prev_t` to
+/// `cur_t`. Analytical integration guarantees identical total roll distance across any frame rate
+/// or Bullet Time slow-motion scale.
+fn roll_travel_delta_m(total_dist_m: f32, prev_t: f32, cur_t: f32) -> f32 {
+    if !total_dist_m.is_finite() || total_dist_m <= 0.0 {
+        return 0.0;
+    }
+    let p0 = if prev_t.is_finite() {
+        prev_t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let p1 = if cur_t.is_finite() {
+        cur_t.clamp(p0, 1.0)
+    } else {
+        p0
+    };
+    let d = total_dist_m * (roll_travel_curve(p1) - roll_travel_curve(p0));
+    if d.is_finite() {
+        d.clamp(0.0, total_dist_m)
+    } else {
+        0.0
+    }
+}
+
+/// Subtracts any horizontal displacement along `dir` that RAGE's physics solver already applied
+/// between ticks so root-motion positioning never double-counts physics velocity.
+fn roll_remaining_step_m(
+    cur_pos: Vec3,
+    last_pos: Option<Vec3>,
+    dir: Vec3,
+    desired_step_m: f32,
+) -> f32 {
+    if !desired_step_m.is_finite() || desired_step_m <= 0.0 {
+        return 0.0;
+    }
+    let Some(prev) = last_pos else {
+        return desired_step_m;
+    };
+    if !cur_pos.x.is_finite()
+        || !cur_pos.y.is_finite()
+        || !prev.x.is_finite()
+        || !prev.y.is_finite()
+        || !dir.x.is_finite()
+        || !dir.y.is_finite()
+    {
+        return desired_step_m;
+    }
+    let phys_along = (cur_pos.x - prev.x) * dir.x + (cur_pos.y - prev.y) * dir.y;
+    let already = if phys_along.is_finite() {
+        phys_along.clamp(0.0, desired_step_m)
+    } else {
+        0.0
+    };
+    (desired_step_m - already).max(0.0)
+}
+
+/// Returns `true` when a horizontal raycast hit represents a solid obstacle (wall, pillar, cover
+/// barrier, vehicle, prop, or NPC) rather than a walkable uphill static map slope/ramp.
+fn is_roll_blocking_hit(hit_is_entity: bool, hit_normal_z: f32) -> bool {
+    if hit_is_entity {
+        return true;
+    }
+    if !hit_normal_z.is_finite() {
+        return true;
+    }
+    hit_normal_z < ROLL_WALKABLE_NORMAL_Z
+}
+
+/// Clamps a desired horizontal Combat Roll step (m) against the closest obstacle hit distance (m)
+/// along the roll direction, keeping [`ROLL_CAPSULE_CLEARANCE_M`] between the ped center and the
+/// obstacle. Returns `(allowed_step_m, hit_wall)`.
+fn clamp_roll_step_for_obstacle(
+    desired_step_m: f32,
+    nearest_obstacle_dist_m: Option<f32>,
+) -> (f32, bool) {
+    if !desired_step_m.is_finite() || desired_step_m <= 0.0 {
+        return (0.0, false);
+    }
+    let Some(hit_dist) = nearest_obstacle_dist_m else {
+        return (desired_step_m, false);
+    };
+    if !hit_dist.is_finite() || hit_dist <= 0.0 {
+        return (0.0, true);
+    }
+    let max_safe = (hit_dist - ROLL_CAPSULE_CLEARANCE_M).max(0.0);
+    if max_safe < desired_step_m {
+        (max_safe, true)
+    } else {
+        (desired_step_m, false)
+    }
+}
+
+/// Result of resolving one collision- and terrain-checked Combat Roll travel micro-step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RollStepOutcome {
+    next_pos: Vec3,
+    applied_dist_m: f32,
+    grounded: bool,
+    blocked: bool,
+}
+
+/// Resolves the obstacle-safe, terrain-tracked next world position for a single Combat Roll
+/// micro-step along unit horizontal direction `dir`.
+///
+/// - Clamps horizontal advance cleanly against walls, cars, props, cover, and NPCs.
+/// - Tracks flat pavement, uphill/downhill slopes, curbs, and stairs smoothly (`-0.55..=+0.45 m`)
+///   so the ped never launches into the air or sinks into the floor.
+/// - Blocks unwalkable abrupt vertical rises (`> +0.45 m`, e.g. low planters/tables/barriers).
+/// - Over sudden ledges/drop-offs (`< -0.55 m` or missing ground), preserves `cur_pos.z` and
+///   marks `grounded = false` so RAGE gravity naturally drops the ped off the edge.
+fn resolve_roll_step_position(
+    cur_pos: Vec3,
+    dir: Vec3,
+    desired_step_m: f32,
+    nearest_obstacle_dist_m: Option<f32>,
+    cur_ground_z: Option<f32>,
+    next_ground_z: Option<f32>,
+) -> RollStepOutcome {
+    if !cur_pos.x.is_finite()
+        || !cur_pos.y.is_finite()
+        || !cur_pos.z.is_finite()
+        || !dir.x.is_finite()
+        || !dir.y.is_finite()
+    {
+        return RollStepOutcome {
+            next_pos: cur_pos,
+            applied_dist_m: 0.0,
+            grounded: true,
+            blocked: true,
+        };
+    }
+
+    let (step_m, wall_hit) = clamp_roll_step_for_obstacle(desired_step_m, nearest_obstacle_dist_m);
+    if step_m <= 1e-4 {
+        return RollStepOutcome {
+            next_pos: cur_pos,
+            applied_dist_m: 0.0,
+            grounded: cur_ground_z.is_some(),
+            blocked: wall_hit,
+        };
+    }
+
+    let nx = cur_pos.x + dir.x * step_m;
+    let ny = cur_pos.y + dir.y * step_m;
+
+    match (cur_ground_z, next_ground_z) {
+        (Some(cgz), Some(ngz)) if cgz.is_finite() && ngz.is_finite() => {
+            let dz = ngz - cgz;
+            if dz > ROLL_MAX_STEP_UP_M {
+                return RollStepOutcome {
+                    next_pos: cur_pos,
+                    applied_dist_m: 0.0,
+                    grounded: true,
+                    blocked: true,
+                };
+            }
+            if dz >= -ROLL_MAX_SNAP_DOWN_M {
+                let clearance = (cur_pos.z - cgz).clamp(0.75, 1.08);
+                return RollStepOutcome {
+                    next_pos: Vec3::new(nx, ny, ngz + clearance),
+                    applied_dist_m: step_m,
+                    grounded: true,
+                    blocked: wall_hit,
+                };
+            }
+            RollStepOutcome {
+                next_pos: Vec3::new(nx, ny, cur_pos.z),
+                applied_dist_m: step_m,
+                grounded: false,
+                blocked: wall_hit,
+            }
+        }
+        _ => RollStepOutcome {
+            next_pos: Vec3::new(nx, ny, cur_pos.z),
+            applied_dist_m: step_m,
+            grounded: false,
+            blocked: wall_hit,
+        },
+    }
 }
 
 /// Direct raw pad reading from GTA VI's `PAD_DEVICES` static array (populated for DualSense, Xbox,
@@ -2093,11 +2337,11 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
 
     if is_balanced_roll {
         // Balanced Combat Roll: smooth blended crouch tuck (`immediate = 0` avoids frame-0 snap)
-        // + eased low horizontal glide impulse, paired with our 8-tier athletic tucked 360-degree
-        // roll across all 4 `crSkeleton_UpdateObjects` call sites.
+        // paired with our 8-tier athletic tucked 360-degree roll across all 4
+        // `crSkeleton_UpdateObjects` call sites and obstacle-/terrain-safe root-motion ground
+        // travel (`fly_step`). No upward launch pop: keep feet flush with terrain from frame 0.
         let _ = set_posture_mode(&me, 1, 0);
-        let init_h = compute_smooth_flight_hspeed(phys.h_speed, 0, phys.sustain_game_ms);
-        let _ = me.set_velocity(Vec3::new(dir.x * init_h, dir.y * init_h, phys.up_speed));
+        let _ = me.set_velocity(Vec3::new(dir.x * 1.2, dir.y * 1.2, 0.0));
         let scale = cfg.slow_mo.scale().unwrap_or(1.0).max(0.2);
         let roll_real_ms = (phys.sustain_game_ms as f32 / scale) as u64;
         let ik_ok = roll_anim::start_combat_roll(&me, dir, roll_real_ms);
@@ -2171,12 +2415,17 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
     let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_DIVE_WHOOSH);
 
     let mut st = state.borrow_mut();
-    st.dive_start_pos = me.position().ok();
+    let start_pos = me.position().ok();
+    st.dive_start_pos = start_pos;
     st.flight = Some(Flight {
         balanced_roll: is_balanced_roll,
         sustain_done: false,
         arrest_done: false,
         max_dz: 0.0,
+        roll_prev_progress: 0.0,
+        roll_last_pos: start_pos,
+        roll_travel_applied_m: 0.0,
+        roll_wall_stopped: false,
     });
     apply_tick_actions(g, &me, &mut st, actions, now_ms);
     viper::log!(
@@ -2792,6 +3041,16 @@ struct Flight {
     arrest_done: bool,
     /// Peak vertical offset above dive start (m), for end-of-dive telemetry.
     max_dz: f32,
+    /// Previous normalized Combat Roll progress `[0.0, 1.0]` for exact analytical root-motion
+    /// travel integration (`roll_travel_delta_m`).
+    roll_prev_progress: f32,
+    /// Last ped world position after our previous Combat Roll travel step (used to subtract any
+    /// physics displacement RAGE already applied between ticks).
+    roll_last_pos: Option<Vec3>,
+    /// Cumulative horizontal root-motion travel (m) applied during this Combat Roll.
+    roll_travel_applied_m: f32,
+    /// Whether Combat Roll horizontal travel stopped early against a wall, vehicle, or obstacle.
+    roll_wall_stopped: bool,
 }
 
 fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
@@ -2811,7 +3070,7 @@ fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
     if f.balanced_roll {
         let roll_dur = phys.sustain_game_ms.max(150);
         // Let the visual 360-degree rigid roll complete smoothly across the full roll window even
-        // if horizontal ground-carry arrests slightly earlier (zero visual snap on landing).
+        // if horizontal travel stops earlier against a wall (zero visual snap on landing).
         let progress = (game_elapsed as f32 / roll_dur as f32).clamp(0.0, 1.0);
         let scale = st.sm.slow_mo.scale().unwrap_or(1.0);
         roll_anim::sync_roll_progress(me, progress, scale, roll_dur);
@@ -2828,17 +3087,90 @@ fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
             return;
         }
 
-        let blocked = wall_ahead(g, me, dir);
-        if game_elapsed >= phys.sustain_game_ms || blocked {
+        // GTA V / Max Payne 3 root-motion Combat Roll travel:
+        // On a grounded crouched ped with no native `CTaskCombatRoll` clip, RAGE's locomotion
+        // solver overwrites `set_velocity` back toward zero every physics step. Advance the ped
+        // along `dir` via analytical cubic smoothstep displacement (`roll_travel_delta_m`) with
+        // waist+chest collision raycasts and live ground/slope/curb tracking, paired with
+        // matching horizontal velocity for silky camera & inter-tick smoothness.
+        let total_dist = st.sm.power.roll_travel_distance_m();
+        let desired_step = roll_travel_delta_m(total_dist, f.roll_prev_progress, progress);
+        f.roll_prev_progress = progress;
+
+        let mut any_grounded = true;
+        if let Ok(mut cur_pos) = me.position() {
+            let mut remaining = roll_remaining_step_m(cur_pos, f.roll_last_pos, dir, desired_step);
+            if remaining > 1e-4 {
+                while remaining > 1e-4 {
+                    let chunk = remaining.min(ROLL_SUBSTEP_MAX_M);
+                    let probe_dist = chunk + ROLL_CAPSULE_CLEARANCE_M;
+                    let obs_dist = roll_obstacle_distance(g, me, cur_pos, dir, probe_dist);
+                    let (clamped_chunk, _) = clamp_roll_step_for_obstacle(chunk, obs_dist);
+                    let cur_gz = ground_z_below(g, me, cur_pos);
+                    let next_gz = if clamped_chunk > 1e-4 {
+                        let probe_pos = Vec3::new(
+                            cur_pos.x + dir.x * clamped_chunk,
+                            cur_pos.y + dir.y * clamped_chunk,
+                            cur_pos.z,
+                        );
+                        ground_z_below(g, me, probe_pos)
+                    } else {
+                        cur_gz
+                    };
+                    let outcome = resolve_roll_step_position(
+                        cur_pos,
+                        dir,
+                        chunk,
+                        obs_dist,
+                        cur_gz,
+                        next_gz,
+                    );
+                    any_grounded = outcome.grounded;
+                    if outcome.applied_dist_m > 1e-4
+                        && me.entity().set_position(outcome.next_pos).is_ok()
+                    {
+                        cur_pos = outcome.next_pos;
+                        f.roll_last_pos = Some(cur_pos);
+                        f.roll_travel_applied_m += outcome.applied_dist_m;
+                    } else {
+                        f.roll_last_pos = Some(cur_pos);
+                    }
+                    if outcome.blocked {
+                        f.roll_wall_stopped = true;
+                        break;
+                    }
+                    remaining = (remaining - chunk).max(0.0);
+                }
+            } else {
+                f.roll_last_pos = Some(cur_pos);
+                // Even when `remaining` was already covered by physics, verify no obstacle is
+                // right in front of the capsule so residual velocity arrests cleanly at walls.
+                if let Some(obs_dist) =
+                    roll_obstacle_distance(g, me, cur_pos, dir, ROLL_CAPSULE_CLEARANCE_M + 0.05)
+                {
+                    if obs_dist <= ROLL_CAPSULE_CLEARANCE_M + 0.02 {
+                        f.roll_wall_stopped = true;
+                    }
+                }
+            }
+        }
+
+        if game_elapsed >= phys.sustain_game_ms || f.roll_wall_stopped {
             f.sustain_done = true;
             if !f.arrest_done {
                 f.arrest_done = true;
-                let _ = me.set_velocity(compute_roll_arrest_velocity(v, ROLL_ARREST_VEL_SCALE));
+                let arrest_vel = if f.roll_wall_stopped {
+                    Vec3::new(0.0, 0.0, v.z.min(0.0))
+                } else {
+                    compute_roll_arrest_velocity(v, ROLL_ARREST_VEL_SCALE)
+                };
+                let _ = me.set_velocity(arrest_vel);
                 let _ = set_posture_mode(me, 0, 0);
                 let cam = g.gameplay_camera();
                 if cam.rotation.yaw.is_finite() {
                     let cur_yaw = me.heading().unwrap_or(cam.rotation.yaw);
-                    let next_yaw = smooth_heading_toward(cur_yaw, cam.rotation.yaw, MAX_HEADING_STEP_RAD);
+                    let next_yaw =
+                        smooth_heading_toward(cur_yaw, cam.rotation.yaw, MAX_HEADING_STEP_RAD);
                     let _ = me.set_heading(next_yaw);
                 }
             }
@@ -2846,16 +3178,11 @@ fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
             return;
         }
 
-        // Low-profile horizontal crouch glide: tiny initial micro-lift breaks static ground
-        // friction cleanly across all 4 directions, with smooth C2 ease-in & ease-out velocity.
-        const ROLL_LIFT_MS: u64 = 85;
-        let vz = if game_elapsed < ROLL_LIFT_MS {
-            phys.up_speed * (1.0 - (game_elapsed as f32 / ROLL_LIFT_MS as f32) * 0.5)
-        } else {
-            v.z.min(0.15)
-        };
-        let cur_h = compute_smooth_flight_hspeed(phys.h_speed, game_elapsed, phys.sustain_game_ms);
-        let _ = me.set_velocity(Vec3::new(dir.x * cur_h, dir.y * cur_h, vz));
+        // Sync physics horizontal velocity to the analytical roll curve derivative so camera
+        // follow and sub-tick motion stay silky smooth without lifting off the ground.
+        let instant_speed = roll_travel_speed_mps(total_dist, progress, roll_dur);
+        let vz = if any_grounded { 0.0 } else { v.z.min(0.0) };
+        let _ = me.set_velocity(Vec3::new(dir.x * instant_speed, dir.y * instant_speed, vz));
         st.flight = Some(f);
         return;
     }
@@ -3046,6 +3373,45 @@ fn wall_ahead_dist(g: &Game<'_>, me: &Ped<'_>, pos: Vec3, dir: Vec3, dist: f32) 
         .is_some()
 }
 
+/// Casts waist-height (`-0.25 m`) and chest-height (`+0.25 m`) horizontal collision rays along
+/// `dir` up to `probe_dist` and returns the closest solid obstacle distance (m) along `dir`.
+/// Walkable static map slopes (`normal.z >= ROLL_WALKABLE_NORMAL_Z`) are ignored so uphill rolls
+/// climb ramps and stairs cleanly while walls, cover, vehicles, props, and NPCs stop travel.
+fn roll_obstacle_distance(
+    g: &Game<'_>,
+    me: &Ped<'_>,
+    pos: Vec3,
+    dir: Vec3,
+    probe_dist: f32,
+) -> Option<f32> {
+    if !probe_dist.is_finite() || probe_dist <= 1e-3 {
+        return None;
+    }
+    let mask = Hits::MAP | Hits::OBJECTS | Hits::VEHICLES | Hits::PEDS;
+    let mut nearest: Option<f32> = None;
+    for z_off in [ROLL_RAY_WAIST_Z_OFF, ROLL_RAY_CHEST_Z_OFF] {
+        let start = Vec3::new(pos.x, pos.y, pos.z + z_off);
+        let end = Vec3::new(
+            start.x + dir.x * probe_dist,
+            start.y + dir.y * probe_dist,
+            start.z,
+        );
+        if let Ok(Some(hit)) = g.raycast(start, end, mask, Some(&me.entity())) {
+            if is_roll_blocking_hit(hit.entity.is_some(), hit.normal.z) {
+                let d = ((hit.position.x - start.x) * dir.x + (hit.position.y - start.y) * dir.y)
+                    .max(0.0);
+                if d.is_finite() {
+                    nearest = Some(match nearest {
+                        Some(prev) => prev.min(d),
+                        None => d,
+                    });
+                }
+            }
+        }
+    }
+    nearest
+}
+
 fn ground_sample_below(g: &Game<'_>, me: &Ped<'_>, pos: Vec3) -> Option<GroundSample> {
     let start = pos + Vec3::new(0.0, 0.0, 0.65);
     let end = pos - Vec3::new(0.0, 0.0, 2.5);
@@ -3178,6 +3544,12 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             if let (Some(from), Ok(to)) = (st.dive_start_pos.take(), me.position()) {
                 let d = to - from;
                 let max_dz = flight.map_or(0.0, |f| f.max_dz);
+                let roll_travel = flight.map_or(0.0, |f| f.roll_travel_applied_m);
+                let roll_wall = if flight.is_some_and(|f| f.roll_wall_stopped) {
+                    "[wall]"
+                } else {
+                    ""
+                };
                 let (secmo_ok, secmo_zeroed, secmo_orig_w, secmo_norm) = roll_anim::secmo_stats();
                 let (hair_ok, hair_zeroed, hair_orig_w, hair_norm) = roll_anim::hair_stats();
                 let (hb_ok, hb_refreshed) = roll_anim::hair_bounds_stats();
@@ -3185,7 +3557,7 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                 let (aim_frames, aim_max_deg, t1_cnt, t2_cnt, t3_cnt, ph_r_tier) =
                     roll_anim::aim_stats();
                 viper::log!(
-                    "dive-and-shoot v{MOD_VERSION}: {} ended (engine={}, pose_frames={}, peak_deg={:.1}, aim_frames={}, aim_max_deg={:.1}, tiers={}/{}/{} phR={}, prone_ms={}, crawl={:.2}m, ground=[drop={:.2}m max_slope={:.1}deg], secmo={}[zeroed={} orig_w={} norm={}], hair={}[zeroed={} orig_w={} norm={}], hbounds={}[refreshed={}]), moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={} [air={} ground={} cw={} fb={} att={}], max_rt={:.2}, dis_atk={:.2}, fire_src={}, wep={:#x})",
+                    "dive-and-shoot v{MOD_VERSION}: {} ended (engine={}, pose_frames={}, peak_deg={:.1}, aim_frames={}, aim_max_deg={:.1}, tiers={}/{}/{} phR={}, prone_ms={}, crawl={:.2}m, roll_travel={:.2}m{}, ground=[drop={:.2}m max_slope={:.1}deg], secmo={}[zeroed={} orig_w={} norm={}], hair={}[zeroed={} orig_w={} norm={}], hbounds={}[refreshed={}]), moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={} [air={} ground={} cw={} fb={} att={}], max_rt={:.2}, dis_atk={:.2}, fire_src={}, wep={:#x})",
                     st.sm.style.label(),
                     st.last_engine,
                     st.last_roll_stats.0,
@@ -3198,6 +3570,8 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                     ph_r_tier,
                     st.sm.prone_hold_ms(),
                     st.dive_crawl_m,
+                    roll_travel,
+                    roll_wall,
                     g_drop_z,
                     g_max_slope_deg,
                     if secmo_ok { "on" } else { "off" },
@@ -5437,5 +5811,234 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn v0121_roll_travel_curve_ease_in_fast_mid_ease_out_and_exact_total_distance() {
+        // Preset distances are ordered Short < Normal < Long, with Normal in the calibrated
+        // GTA V / Max Payne 3 combat-roll range (~2.2-2.8 m).
+        let d_short = DivePower::Short.roll_travel_distance_m();
+        let d_normal = DivePower::Normal.roll_travel_distance_m();
+        let d_long = DivePower::Long.roll_travel_distance_m();
+        assert!(d_short < d_normal && d_normal < d_long);
+        assert!(
+            (2.2..=2.8).contains(&d_normal),
+            "Normal roll travel distance {d_normal:.2}m outside 2.2-2.8 m target"
+        );
+
+        // Endpoint values & smooth zero-slope boundaries.
+        assert!((roll_travel_curve(0.0) - 0.0).abs() < 1e-6);
+        assert!((roll_travel_curve(0.5) - 0.5).abs() < 1e-6);
+        assert!((roll_travel_curve(1.0) - 1.0).abs() < 1e-6);
+        assert_eq!(roll_travel_curve(-0.5), 0.0);
+        assert_eq!(roll_travel_curve(1.5), 1.0);
+        assert_eq!(roll_travel_curve(f32::NAN), 0.0);
+
+        // Velocity curve: zero at t=0 and t=1, fast athletic peak at t=0.5.
+        let dur_ms = DivePower::Normal.physics(DiveStyle::CombatRoll).sustain_game_ms;
+        let v0 = roll_travel_speed_mps(d_normal, 0.0, dur_ms);
+        let v_early = roll_travel_speed_mps(d_normal, 0.15, dur_ms);
+        let v_mid = roll_travel_speed_mps(d_normal, 0.50, dur_ms);
+        let v_late = roll_travel_speed_mps(d_normal, 0.85, dur_ms);
+        let v1 = roll_travel_speed_mps(d_normal, 1.0, dur_ms);
+        assert!(v0.abs() < 1e-5);
+        assert!(v1.abs() < 1e-5);
+        assert!(v_early > 0.5 && v_mid > v_early && v_mid > v_late);
+        assert!((v_early - v_late).abs() < 1e-4, "symmetric ease-in/ease-out");
+        assert!(
+            (6.5..=9.5).contains(&v_mid),
+            "mid-roll peak speed {v_mid:.2} m/s should feel athletic without teleporting"
+        );
+
+        // Monotonicity & exact analytical integration regardless of tick rate, slow-mo, or hitches.
+        let schedules: &[(&str, &[f32])] = &[
+            ("60Hz_1x", &[0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0]),
+            ("30Hz_hitch", &[0.0, 0.08, 0.27, 0.51, 0.79, 0.94, 1.0]),
+            ("slowmo_30pct", &[0.0, 0.01, 0.03, 0.06, 0.12, 0.22, 0.36, 0.50, 0.64, 0.78, 0.88, 0.96, 1.0]),
+        ];
+        for power in [DivePower::Short, DivePower::Normal, DivePower::Long] {
+            let target = power.roll_travel_distance_m();
+            for &(label, ts) in schedules {
+                let mut sum = 0.0f32;
+                let mut prev = 0.0f32;
+                for &t in ts {
+                    let delta = roll_travel_delta_m(target, prev, t);
+                    assert!(delta >= 0.0, "{power:?}/{label}: negative step at t={t}");
+                    sum += delta;
+                    prev = t;
+                }
+                assert!(
+                    (sum - target).abs() < 1e-4,
+                    "{power:?}/{label}: integrated {sum:.5}m != target {target:.5}m"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v0121_roll_travel_directional_vectors_all_eight_directions_and_camera_yaws() {
+        let target_dist = DivePower::Normal.roll_travel_distance_m();
+        let inputs = [
+            ("forward", 0.0f32, -1.0f32),
+            ("backward", 0.0, 1.0),
+            ("right", 1.0, 0.0),
+            ("left", -1.0, 0.0),
+            ("fwd_right", 1.0, -1.0),
+            ("fwd_left", -1.0, -1.0),
+            ("back_right", 1.0, 1.0),
+            ("back_left", -1.0, 1.0),
+            ("neutral_default_fwd", 0.0, 0.0),
+        ];
+        let yaws = [0.0f32, 0.785_398_2, 2.356_194_5, -1.570_796_4];
+
+        for &yaw in &yaws {
+            for &(name, lr, ud) in &inputs {
+                let (dir, _) = compute_dive_direction(yaw, lr, ud);
+                assert!((dir.length() - 1.0).abs() < 1e-4 && dir.z == 0.0);
+
+                let start = Vec3::new(100.0, -50.0, 10.95);
+                let mut pos = start;
+                let mut last_pos = Some(start);
+                let mut prev_t = 0.0f32;
+                let steps = 29;
+                for i in 1..=steps {
+                    let t = i as f32 / steps as f32;
+                    let desired = roll_travel_delta_m(target_dist, prev_t, t);
+                    prev_t = t;
+
+                    // Simulate RAGE physics already applying 20% of the step on even ticks;
+                    // remaining step must subtract it cleanly without double-counting.
+                    if i % 2 == 0 {
+                        let phys_d = desired * 0.20;
+                        pos = Vec3::new(pos.x + dir.x * phys_d, pos.y + dir.y * phys_d, pos.z);
+                    }
+                    let rem = roll_remaining_step_m(pos, last_pos, dir, desired);
+                    let outcome = resolve_roll_step_position(
+                        pos,
+                        dir,
+                        rem,
+                        None,
+                        Some(10.0),
+                        Some(10.0),
+                    );
+                    assert!(!outcome.blocked && outcome.grounded);
+                    pos = outcome.next_pos;
+                    last_pos = Some(pos);
+                }
+
+                let disp = Vec3::new(pos.x - start.x, pos.y - start.y, 0.0);
+                let along = disp.x * dir.x + disp.y * dir.y;
+                let lateral = (disp.x * (-dir.y) + disp.y * dir.x).abs();
+                assert!(
+                    (along - target_dist).abs() < 1e-3,
+                    "yaw={yaw:.2} {name}: along={along:.4}m != {target_dist:.4}m"
+                );
+                assert!(
+                    lateral < 1e-3,
+                    "yaw={yaw:.2} {name}: lateral drift {lateral:.5}m"
+                );
+                assert!((pos.z - start.z).abs() < 1e-4, "flat ground Z drifted");
+            }
+        }
+
+        // Backward knockback from a dynamic contact must not over-boost remaining_step above desired.
+        let dir = Vec3::new(0.0, 1.0, 0.0);
+        let pushed_back = Vec3::new(0.0, -0.30, 1.0);
+        let rem = roll_remaining_step_m(pushed_back, Some(Vec3::new(0.0, 0.0, 1.0)), dir, 0.12);
+        assert!((rem - 0.12).abs() < 1e-6);
+    }
+
+    #[test]
+    fn v0121_roll_travel_wall_stop_clamping_and_terrain_slope_curb_ledge_safety() {
+        let dir = Vec3::new(0.0, 1.0, 0.0);
+
+        // 1. Obstacle hit filtering: entities (vehicles/props/NPCs) always block even with sloped
+        //    surfaces; static map only blocks when steeper than walkable ramp threshold.
+        assert!(is_roll_blocking_hit(true, 0.95));
+        assert!(is_roll_blocking_hit(false, 0.0));
+        assert!(is_roll_blocking_hit(false, 0.40));
+        assert!(!is_roll_blocking_hit(false, 0.85));
+
+        // 2. Wall clamping: rolling toward a wall 1.20 m away must glide flush up to
+        //    ROLL_CAPSULE_CLEARANCE_M (0.45 m) and NEVER cross into the wall.
+        let wall_y = 1.20f32;
+        let mut pos = Vec3::new(0.0, 0.0, 1.95);
+        let mut prev_t = 0.0f32;
+        let mut hit_wall = false;
+        let target = DivePower::Normal.roll_travel_distance_m();
+        for i in 1..=30 {
+            let t = i as f32 / 30.0;
+            let step = roll_travel_delta_m(target, prev_t, t);
+            prev_t = t;
+            let dist_to_wall = wall_y - pos.y;
+            let obs = if dist_to_wall <= step + ROLL_CAPSULE_CLEARANCE_M {
+                Some(dist_to_wall)
+            } else {
+                None
+            };
+            let out = resolve_roll_step_position(pos, dir, step, obs, Some(1.0), Some(1.0));
+            pos = out.next_pos;
+            if out.blocked {
+                hit_wall = true;
+                break;
+            }
+        }
+        assert!(hit_wall, "roll should stop against wall at y={wall_y}");
+        assert!(
+            (pos.y - (wall_y - ROLL_CAPSULE_CLEARANCE_M)).abs() < 1e-3,
+            "stopped at y={:.4} instead of flush clearance {:.4}",
+            pos.y,
+            wall_y - ROLL_CAPSULE_CLEARANCE_M
+        );
+        // Once flush against the wall, any further roll step must produce zero advance.
+        let flush_out = resolve_roll_step_position(
+            pos,
+            dir,
+            0.15,
+            Some(ROLL_CAPSULE_CLEARANCE_M),
+            Some(1.0),
+            Some(1.0),
+        );
+        assert!(flush_out.blocked);
+        assert_eq!(flush_out.applied_dist_m, 0.0);
+        assert_eq!(flush_out.next_pos, pos);
+
+        // 3. Terrain safety: uphill slope (+0.10 m), curb (+0.20 m), stairs (+0.25 m), downhill (-0.30 m).
+        let start = Vec3::new(0.0, 0.0, 10.95);
+        for &(label, next_gz) in &[
+            ("uphill", 10.10f32),
+            ("curb", 10.20),
+            ("stairs_up", 10.25),
+            ("downhill", 9.70),
+        ] {
+            let out = resolve_roll_step_position(start, dir, 0.14, None, Some(10.0), Some(next_gz));
+            assert!(!out.blocked && out.grounded, "{label}: should remain grounded & unblocked");
+            assert!((out.applied_dist_m - 0.14).abs() < 1e-5, "{label}: full step expected");
+            assert!(
+                (out.next_pos.z - (next_gz + 0.95)).abs() < 1e-4,
+                "{label}: z={:.4} should track next_gz + 0.95 ({:.4})",
+                out.next_pos.z,
+                next_gz + 0.95
+            );
+        }
+
+        // 4. Abrupt vertical rise (> 0.45 m, e.g. low planter/barrier under waist ray): blocked.
+        let planter = resolve_roll_step_position(start, dir, 0.14, None, Some(10.0), Some(10.60));
+        assert!(planter.blocked);
+        assert_eq!(planter.applied_dist_m, 0.0);
+        assert_eq!(planter.next_pos, start);
+
+        // 5. Sudden ledge drop-off (< -0.55 m or missing ground): do NOT teleport Z downward;
+        //    keep cur_pos.z and mark grounded=false so gravity pulls ped off cleanly.
+        let ledge = resolve_roll_step_position(start, dir, 0.14, None, Some(10.0), Some(8.20));
+        assert!(!ledge.blocked);
+        assert!(!ledge.grounded);
+        assert!((ledge.applied_dist_m - 0.14).abs() < 1e-5);
+        assert_eq!(ledge.next_pos.z, start.z);
+
+        let void_drop = resolve_roll_step_position(start, dir, 0.14, None, Some(10.0), None);
+        assert!(!void_drop.blocked);
+        assert!(!void_drop.grounded);
+        assert_eq!(void_drop.next_pos.z, start.z);
     }
 }

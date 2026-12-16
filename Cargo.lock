@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "viper-dive-and-shoot"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "viper",
  "viper-rt",
