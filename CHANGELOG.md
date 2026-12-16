@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.21
+
+- **Improved: Combat Roll now travels a crisp, obstacle-safe GTA V / Max Payne 3 combat-roll distance instead of spinning in place!**
+  - Root cause: Because Combat Roll runs on a grounded, non-ragdoll crouched ped (`set_posture_mode(1)` + `up_speed = 0.90 m/s`, ~4 cm ballistic rise inside RAGE's ground-snap tolerance) with no native `CTaskCombatRoll` `.ycd` root-motion clip, RAGE's grounded locomotion solver (`CTaskMotionPed`) overwrote `me.set_velocity(...)` back toward zero crouch-idle root velocity every physics step, leaving the character rolling nearly in place.
+  - **Analytical Root-Motion Roll Travel Curve**: drives directional ground displacement along the exact 360° roll input vector (forward, backward, left, right, and diagonals) using a smooth cubic Hermite ease-in / fast-mid / ease-out curve (`3t² - 2t³`) scaled by `Dive Power` (**Short: `2.00 m`**, **Normal: `2.55 m`**, **Long: `3.10 m`**) in exact lockstep with the 360° tucked roll animation — frame-rate and Bullet Time slow-mo invariant, with physics-displacement subtraction so RAGE velocity is never double-counted.
+  - **Waist & Chest Obstacle Collision + Live Terrain/Slope/Curb Tracking**: casts dual waist- and chest-height collision raycasts (`Hits::MAP | OBJECTS | VEHICLES | PEDS`) before every sub-step (`<= 0.25 m`) to clamp travel flush at `0.45 m` capsule clearance against walls, cars, cover barriers, and NPCs with zero clipping, tracks flat ground, uphill/downhill slopes, curbs, and stairs cleanly (`-0.55..=+0.45 m`) without air launches or floor sinking, blocks steep vertical rises (`> 0.45 m`), and hands off smoothly to gravity when rolling off high ledges.
+  - Preserves `v0.1.20` grounded prone crawl & slope alignment, `v0.1.19` `CHairInstance_GetBounds` hair bounds sync, `v0.1.18` tucked roll & strand-hair suppression, `v0.1.17` 360° upper-body/weapon aim, and `v0.1.16` `SecMotion` cloth sync with zero regression.
+
 ## v0.1.20
 
 - **Fixed: Prone & Prone Crawl now hug the ground snugly on flat pavement, curbs, stairs, and hills — zero hovering or floating!**
