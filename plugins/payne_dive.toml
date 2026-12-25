@@ -1,0 +1,46 @@
+[keys]
+menu = "F5"
+payne_dive = "1"
+regen_cycle = "F6"
+
+[mod]
+# Horizontal jump distance multiplier: 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0
+dive_distance = "3.0"
+# Bullet-time & Vehicle Focus slow-mo scale: 0.125, 0.20, 0.30, 0.40, 0.60, or off
+slow_mo = "0.125"
+# Maximum real-time duration of slow-motion in milliseconds (99000 = 99s)
+max_slow_mo_ms = "99000"
+# Passive health regeneration (HP per real-time second, range 0.0..100.0; 0.0 = off)
+# Press F6 in-game (rebindable via [keys].regen_cycle) to cycle 0 -> 5 -> 15 -> 30 -> 60 HP/s live!
+health_regen_hps = "15.0"
+
+# =============================================================================
+# LIVE HOT-RELOAD BOWLING TUNING (Zero compilation! Edit & Ctrl+S while GTA VI
+# runs; PayneDive auto-reloads this file every 1.5 s and logs the new values.)
+# Kept inside [mod] so VIper's own TOML parser logs zero unknown-section warnings.
+# =============================================================================
+# Projectile launch speed along the camera ray (m/s, range 5.0..150.0; default 63.0 = 3x base)
+bowling_speed_mps = "63.0"
+# Minimum upward velocity lift when aiming level/up (m/s, range 0.0..40.0; disabled when aiming down)
+bowling_min_lift_z = "8.0"
+# Upper-torso forward torque + COM impulse to launch/redirect ragdoll (range 0.0..150.0)
+bowling_top_force = "45.0"
+# Lower-body foot sweep counter-force on initial launch (range 0.0..100.0)
+bowling_foot_sweep = "18.0"
+# Slow-motion scale while holding Sprint in Ragdoll Bowling (range 0.05..1.0)
+bowling_slow_mo = "0.45"
+# Minimum real-time cooldown between repeated Jump projectile shots (ms, range 50..2000)
+bowling_refire_ms = "120"
+# Coasting settle window on ground after releasing Sprint (ms, range 200..5000)
+bowling_settle_ms = "900"
+# Kinetic ramming knockback impulse on NPCs (range 0.0..100.0)
+bowling_npc_force = "24.0"
+# Kinetic ramming upper-chassis roll impulse on vehicles (range 0.0..80.0)
+bowling_veh_top_force = "15.0"
+# Kinetic ramming lower-chassis counter-impulse on vehicles (range 0.0..80.0)
+bowling_veh_bot_counter = "7.0"
+# Kinetic ramming impulse on dynamic world objects/props (range 0.0..80.0)
+bowling_obj_force = "18.0"
+# Optional full entity invulnerability during active Bowling only ("true"/"false")
+# Default "false" uses FALL + VEHICLE proofs only so bullets/explosions still deal damage!
+bowling_full_invuln = "false"
