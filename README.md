@@ -1,3 +1,4 @@
+<img width="2368" height="1776" alt="krea-0296162d-dac2-4897-a0a8-e6fadbd6d46f" src="https://github.com/user-attachments/assets/8d226432-b878-47dc-97d7-e1b2730a4723" />
 # PayneDive v2.0.5-asi (VISE / GTA VI 1.0.2.1) — Source Code
 
 Native C++20 VISE ABI 1.10 `.asi` port of PayneDive for GTA VI build `1.0.2.1`.
