@@ -10,6 +10,8 @@ Native C++20 VISE ABI 1.10 `.asi` port of PayneDive for GTA VI build `1.0.2.1`.
 - `plugins/payne_dive.toml` — Default runtime configuration (supports live hot-reload).
 - `build.sh` — Cross-compilation script for `x86_64-w64-mingw32-g++`.
 
+Bowling mode is disabled by default, enable with Numpad 9 (VK_NUMPAD9) and use with RMB + Space or gamepad analog. 
+
 ## Building
 1. Download the official **VISE v0.9.10+ Developer SDK** and point `VISE_SDK_INC` to its `include/` folder (`vise.h`, `vise.hpp`, `vise_natives.hpp`, `vise_game.hpp`).
 2. Run:
